@@ -407,11 +407,22 @@ html, body {
 }
 
 body {
-    background: linear-gradient(rgba(10, 11, 16, 0.90), rgba(10, 11, 16, 0.96)), url('assets/analysis_hero.png') no-repeat center center fixed;
+    /* Use scroll attachment — fixed backgrounds desync touch-scroll on Android Chrome
+       (scrollbar moves while page content appears frozen). */
+    background: linear-gradient(rgba(10, 11, 16, 0.90), rgba(10, 11, 16, 0.96)), url('assets/analysis_hero.png') no-repeat center center scroll;
     background-size: cover;
     color: var(--text);
     font-family: 'Inter', sans-serif;
     min-height: 100vh;
+    overflow-x: hidden;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+}
+
+html {
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    height: auto;
 }
 
 .background-blob, .background-blob-2 {
@@ -2210,7 +2221,9 @@ body.light-theme #norra-splashscreen {
 #norra-splashscreen.splash-hidden {
     opacity: 0;
     visibility: hidden;
-    pointer-events: none;
+    pointer-events: none !important;
+    display: none !important;
+    z-index: -1 !important;
 }
 
 .norra-splash-content {
