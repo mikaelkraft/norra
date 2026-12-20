@@ -25,7 +25,7 @@ window.toggleTheme = toggleTheme;
 // Self-healing App Version Cache Management
 (function checkAppVersion() {
     try {
-        const CURRENT_APP_VERSION = '3.5.8';
+        const CURRENT_APP_VERSION = '3.5.9';
         const lastVersion = localStorage.getItem('norra_app_version');
         if (lastVersion !== CURRENT_APP_VERSION) {
             // New version deployed: purge cached predictions so users instantly see fresh live data
@@ -315,11 +315,21 @@ document.addEventListener('DOMContentLoaded', () => {
 // Graceful PWA / In-App Splashscreen Dismissal
 function dismissSplashScreen() {
     const splash = document.getElementById('norra-splashscreen');
+    // Always restore document scroll after splash (never leave body locked)
+    try {
+        const drawer = document.getElementById('match-drawer-overlay');
+        const drawerOpen = drawer && !drawer.classList.contains('hidden');
+        if (!drawerOpen) {
+            document.body.style.overflow = '';
+            document.documentElement.style.overflow = '';
+        }
+    } catch (_) {}
     if (splash && !splash.classList.contains('splash-hidden')) {
         splash.classList.add('splash-hidden');
         setTimeout(() => {
-            if (splash && splash.parentNode) splash.parentNode.removeChild(splash);
-            // After splash is gone, force prediction cards to paint (fixes blank until tab switch)
+            try {
+                if (splash && splash.parentNode) splash.parentNode.removeChild(splash);
+            } catch (_) {}
             try {
                 if (typeof window.triggerDOMRepaintFlip === 'function') {
                     window.triggerDOMRepaintFlip();
@@ -329,7 +339,6 @@ function dismissSplashScreen() {
             } catch (_) {}
         }, 600);
     } else {
-        // Splash already gone — still ensure grid is painted on late dismiss calls
         try {
             if (typeof window.triggerDOMRepaintFlip === 'function') window.triggerDOMRepaintFlip();
         } catch (_) {}
@@ -4462,6 +4471,15 @@ async function loadFooterSocials() {
 
 // Fetch on load
 document.addEventListener('DOMContentLoaded', () => {
+    // Ensure page scroll is never left locked from a prior drawer/modal session
+    try {
+        const drawer = document.getElementById('match-drawer-overlay');
+        const drawerOpen = drawer && !drawer.classList.contains('hidden');
+        if (!drawerOpen) {
+            document.body.style.overflow = '';
+            document.documentElement.style.overflow = '';
+        }
+    } catch (_) {}
     initTheme();
     if (typeof hydratePerformanceStats === 'function') hydratePerformanceStats();
     if (typeof repaintStreakWidget === 'function') repaintStreakWidget({ pulse: false });
