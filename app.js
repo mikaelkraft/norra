@@ -22,8 +22,51 @@ window.initTheme = initTheme;
 window.toggleTheme = toggleTheme;
 
 
-// Instant Cache Hydration: Render immediately from localStorage so users NEVER wait on preloader
-// Enforces 5-minute (300,000ms) TTL so returning users after hours are NEVER shown stale predictions
+// Self-healing App Version Cache Management
+(function checkAppVersion() {
+    try {
+        const CURRENT_APP_VERSION = '3.5.7';
+        const lastVersion = localStorage.getItem('norra_app_version');
+        if (lastVersion !== CURRENT_APP_VERSION) {
+            // New version deployed: purge cached predictions so users instantly see fresh live data
+            localStorage.removeItem('cached_predictions');
+            localStorage.removeItem('cached_predictions_ts');
+            if ('caches' in window) {
+                caches.keys().then(names => names.forEach(n => {
+                    if (n !== 'norra-ai-cache-v40') caches.delete(n);
+                }));
+            }
+        }
+        localStorage.setItem('norra_app_version', CURRENT_APP_VERSION);
+    } catch (_) {}
+})();
+
+// Guard against serving stale prediction bundles (e.g. old localStorage or outdated static predictions.json)
+function _isPredictionsBundleFresh(data, maxAgeHours = 36) {
+    if (!data || typeof data !== 'object') return false;
+    const rawTs = data.last_updated || '';
+    if (rawTs) {
+        const parsed = Date.parse(String(rawTs).replace(' UTC', 'Z').replace(' ', 'T'));
+        if (!Number.isNaN(parsed)) {
+            const ageHrs = (Date.now() - parsed) / 3600000;
+            if (ageHrs > maxAgeHours) return false;
+        }
+    }
+    const list = data.active_predictions || data.predictions || [];
+    if (Array.isArray(list) && list.length > 0) {
+        const sampleDate = String(list[0].date || list[0].match_date || '');
+        if (sampleDate) {
+            const mParsed = Date.parse(sampleDate.replace(' ', 'T') + (sampleDate.includes('Z') ? '' : 'Z'));
+            if (!Number.isNaN(mParsed)) {
+                const ageHrs = (Date.now() - mParsed) / 3600000;
+                if (ageHrs > maxAgeHours) return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Instant Cache Hydration: Render immediately from localStorage only when fresh (<5m TTL & <36h matchday age)
 (function initInstantCache() {
     try {
         if (typeof hydratePerformanceStats === 'function') {
@@ -36,7 +79,7 @@ window.toggleTheme = toggleTheme;
 
         if (cached && (now - cachedTs < PREDICTIONS_CACHE_TTL_MS)) {
             const cachedData = JSON.parse(cached);
-            if (cachedData && (cachedData.active_predictions || cachedData.predictions || cachedData.past_predictions)) {
+            if (_isPredictionsBundleFresh(cachedData, 36) && (cachedData.active_predictions || cachedData.predictions || cachedData.past_predictions)) {
                 if (document.readyState === 'loading') {
                     document.addEventListener('DOMContentLoaded', () => {
                         processPredictionsData(cachedData);
@@ -46,6 +89,9 @@ window.toggleTheme = toggleTheme;
                     processPredictionsData(cachedData);
                     if (typeof hydratePerformanceStats === 'function') hydratePerformanceStats();
                 }
+            } else {
+                localStorage.removeItem('cached_predictions');
+                localStorage.removeItem('cached_predictions_ts');
             }
         } else if (cached && (now - cachedTs >= PREDICTIONS_CACHE_TTL_MS)) {
             // Stale past 5 minutes: purge so stale data is never preserved
@@ -73,11 +119,56 @@ let activeMarketFilter = 'all';
 let frontendSearchQuery = '';
 let currentView = 'active'; // 'active', 'tomorrow', 'future', 'yesterday', 'past', 'live'
 let yesterdaySubView = 'yesterday'; // 'yesterday', 'archive'
-let todaySubView = 'upcoming'; // 'all', 'upcoming', 'finished'
+let todaySubView = 'all'; // 'all', 'upcoming', 'finished'
 let archivePeriodFilter = 'all';
 let currentPage = 1;
 const itemsPerPage = 10;
 const archiveItemsPerPage = 30;
+
+// Hardware-Accelerated Layout & Compositor Sync:
+// Guarantees Chromium/Blink (Chrome/Edge/Brave) and WebKit browsers paint prediction cards immediately
+// without layout thrashing, DOM flickering, or dropping compositor frames.
+window.triggerDOMRepaintFlip = function(targetTab) {
+    try {
+        if (targetTab) {
+            if (currentView === 'active' && typeof switchTodaySubView === 'function') {
+                switchTodaySubView(targetTab);
+                return;
+            } else if (currentView === 'yesterday' && typeof switchYesterdaySubView === 'function') {
+                switchYesterdaySubView(targetTab);
+                return;
+            }
+        }
+        // Double-rAF + forced layout: guarantees first paint on mobile WebView/Chrome
+        // without requiring a tab switch / visibilitychange.
+        const paint = () => {
+            try {
+                if (typeof renderGrid === 'function') renderGrid();
+            } catch (_) {}
+            const grid = document.getElementById('prediction-grid');
+            if (grid) {
+                void grid.offsetHeight;
+                // Nudge compositor if cards were measured at 0 height under splash
+                if (!grid.querySelector('.prediction-card') && typeof getActiveViewFilteredPredictions === 'function') {
+                    try {
+                        if ((typeof todayPredictions !== 'undefined' && todayPredictions.length) ||
+                            (typeof allPredictions !== 'undefined' && allPredictions.length)) {
+                            renderGrid();
+                            void grid.offsetHeight;
+                        }
+                    } catch (_) {}
+                }
+            }
+        };
+        window.requestAnimationFrame(() => {
+            window.requestAnimationFrame(paint);
+        });
+        // Deferred safety pass (splash removal / late font layout)
+        setTimeout(paint, 320);
+    } catch (e) {
+        console.warn('Repaint sync note:', e);
+    }
+};
 
 // ============================================================================
 // MULTI-FORMAT ODDS SWITCHER ENGINE (Decimal, Fractional, American)
@@ -229,7 +320,20 @@ function dismissSplashScreen() {
         splash.classList.add('splash-hidden');
         setTimeout(() => {
             if (splash && splash.parentNode) splash.parentNode.removeChild(splash);
+            // After splash is gone, force prediction cards to paint (fixes blank until tab switch)
+            try {
+                if (typeof window.triggerDOMRepaintFlip === 'function') {
+                    window.triggerDOMRepaintFlip();
+                } else if (typeof renderGrid === 'function') {
+                    renderGrid();
+                }
+            } catch (_) {}
         }, 600);
+    } else {
+        // Splash already gone — still ensure grid is painted on late dismiss calls
+        try {
+            if (typeof window.triggerDOMRepaintFlip === 'function') window.triggerDOMRepaintFlip();
+        } catch (_) {}
     }
 }
 window.dismissSplashScreen = dismissSplashScreen;
@@ -401,16 +505,143 @@ function isFakeCode(s) {
 window.isFakeCode = isFakeCode;
 
 // Dynamic backend URL resolution:
-// If running on local development (localhost / 127.0.0.1) or directly served by the Render container, use window.location.origin.
-// Otherwise (when hosted statically on mynorra.xyz, GitHub Pages, etc.), point explicitly to the Render dynamic API: https://norra-ai.onrender.com
+// If running on local development (localhost / 127.0.0.1) or directly served by Altare / Azure container, use window.location.origin.
+// Otherwise (when hosted statically on mynorra.xyz, GitHub Pages, etc.), point explicitly to the backend API.
+const AZURE_PRODUCTION_BACKEND = 'https://i.mynorra.xyz';
+
 const BACKEND_URL = (function getBackendUrl() {
-    if (typeof window === 'undefined' || !window.location) return 'https://norra-ai.onrender.com';
+    if (typeof window === 'undefined' || !window.location) return AZURE_PRODUCTION_BACKEND;
     const host = (window.location.hostname || '').toLowerCase();
-    if (host === 'localhost' || host === '127.0.0.1' || host.includes('onrender.com')) {
+    if (host === 'localhost' || host === '127.0.0.1' || host === 'i.mynorra.xyz' || host.includes('azurewebsites.net') || host.includes('altare.gg') || host.includes('altr.cc')) {
         return window.location.origin;
     }
-    return 'https://norra-ai.onrender.com';
+    if (typeof window !== 'undefined' && window._customBackendUrl) {
+        return String(window._customBackendUrl).replace(/\/+$/, '');
+    }
+    try {
+        const stored = localStorage.getItem('norra_backend_url');
+        if (stored && typeof stored === 'string' && stored.startsWith('http')) {
+            const lower = stored.toLowerCase();
+            if (!lower.includes('onrender.com') && !lower.includes('render')) {
+                return stored.replace(/\/+$/, '');
+            } else {
+                localStorage.removeItem('norra_backend_url');
+            }
+        }
+    } catch (_) {}
+    return AZURE_PRODUCTION_BACKEND;
 })();
+
+// Decoupled Norra Scores Global API (scores.mynorra.xyz)
+// Eliminates repetitive live match polling to cloud backend, preventing free tier compute exhaustion.
+function getScoresApiKey() {
+    if (typeof window !== 'undefined') {
+        if (window._scoresApiKey) return String(window._scoresApiKey).trim();
+        try {
+            const stored = localStorage.getItem('norra_scores_api_key');
+            if (stored && stored.trim()) return stored.trim();
+        } catch (_) {}
+    }
+    return 'norra_live_master_internal_access_2026';
+}
+window.getScoresApiKey = getScoresApiKey;
+
+const SCORES_API_URL = (function getScoresApiUrl() {
+    if (typeof window === 'undefined' || !window.location) return 'https://scores.mynorra.xyz';
+    const host = (window.location.hostname || '').toLowerCase();
+    if (host === 'scores.mynorra.xyz') {
+        return window.location.origin;
+    }
+    try {
+        const storedUrl = localStorage.getItem('norra_scores_api_url');
+        if (storedUrl && typeof storedUrl === 'string' && storedUrl.startsWith('http')) {
+            return storedUrl.replace(/\/+$/, '');
+        }
+    } catch (_) {}
+    return 'https://scores.mynorra.xyz';
+})();
+
+function cleanTeamNameForDedup(name) {
+    if (!name) return '';
+    return String(name)
+        .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+        .replace(/[\(\[].*?[\)\]]/g, '')
+        .replace(/\b(18\d{2}|19\d{2}|20\d{2})\b/g, '')
+        .replace(/\b(fc|cf|sc|ac|cd|afc|fk|sk|sv|ssc|as|rc|ud|rb|calcio|club)\b/gi, '')
+        .replace(/[^a-z0-9]/gi, '')
+        .toLowerCase()
+        .trim();
+}
+window.cleanTeamNameForDedup = cleanTeamNameForDedup;
+
+function normalizeScoresApiMatch(m) {
+    if (!m) return null;
+    const isLive = m.status && typeof m.status === 'object'
+        ? Boolean(m.status.isLive || m.status.state === 'in')
+        : (m.status === 'live' || m.status === 'halftime');
+    const clock = (m.status && typeof m.status === 'object')
+        ? (m.status.clock || m.status.detail || '')
+        : (m.clock || '');
+    const isHT = (clock === 'HT' || (m.status && typeof m.status === 'object' && String(m.status.description || '').toLowerCase().includes('halftime')) || m.status === 'halftime');
+    const isFT = m.status && typeof m.status === 'object'
+        ? Boolean(m.status.completed || m.status.state === 'post')
+        : (m.status === 'finished');
+    const statusStr = isLive ? (isHT ? 'halftime' : 'live') : (isFT ? 'finished' : 'scheduled');
+
+    let leagueName = (m.league && typeof m.league === 'object') ? (m.league.name || m.league.abbreviation || m.league.slug) : (m.league || 'Other Competitions');
+    const leagueSlug = (m.league && typeof m.league === 'object') ? (m.league.slug || '') : '';
+
+    // Intelligently preserve domestic women's league names
+    const leagueCheck = `${m.note || ''} ${m.name || ''} ${leagueSlug} ${leagueName}`.toLowerCase();
+    if (leagueCheck.includes('players cup') || leagueCheck.includes('wsl cup')) {
+        leagueName = 'WSL Players Cup';
+    } else if (leagueCheck.includes("women's fa cup") || leagueCheck.includes("womens fa cup") || (leagueCheck.includes('fa cup') && (leagueCheck.includes('women') || leagueCheck.includes('ladies')))) {
+        leagueName = "Women's FA Cup";
+    } else if (leagueCheck.includes("women's super league") || leagueCheck.includes("womens super league") || /\bwsl\b/.test(leagueCheck)) {
+        leagueName = "Women's Super League";
+    } else if (leagueCheck.includes('a-league women') || (leagueCheck.includes('a-league') && (leagueCheck.includes('women') || leagueCheck.includes('w.')))) {
+        leagueName = 'A-League Women';
+    } else if (leagueCheck.includes('nwsl')) {
+        leagueName = 'NWSL';
+    } else if (leagueCheck.includes('liga mx femenil') || (leagueCheck.includes('liga mx') && leagueCheck.includes('femenil'))) {
+        leagueName = 'Liga MX Femenil';
+    }
+
+    const homeName = (m.home && typeof m.home === 'object') ? (m.home.displayName || m.home.name || '') : (m.home_name || m.home || 'Home');
+    const awayName = (m.away && typeof m.away === 'object') ? (m.away.displayName || m.away.name || '') : (m.away_name || m.away || 'Away');
+    const homeLogo = (m.home && typeof m.home === 'object') ? (m.home.logo || '') : (m.home_logo || '');
+    const awayLogo = (m.away && typeof m.away === 'object') ? (m.away.logo || '') : (m.away_logo || '');
+    const homeScore = (m.home && typeof m.home === 'object' && m.home.score !== undefined && m.home.score !== null) ? m.home.score : (m.home_score !== undefined ? m.home_score : null);
+    const awayScore = (m.away && typeof m.away === 'object' && m.away.score !== undefined && m.away.score !== null) ? m.away.score : (m.away_score !== undefined ? m.away_score : null);
+
+    return {
+        id: String(m.id || m.source?.event_id || ''),
+        fixture_id: String(m.id || m.source?.event_id || ''),
+        league: leagueName,
+        league_slug: leagueSlug,
+        date: m.date || '',
+        home: {
+            id: m.home?.id || m.home?.source_id,
+            name: homeName,
+            logo: homeLogo,
+            score: homeScore
+        },
+        away: {
+            id: m.away?.id || m.away?.source_id,
+            name: awayName,
+            logo: awayLogo,
+            score: awayScore
+        },
+        home_name: homeName,
+        away_name: awayName,
+        home_score: homeScore,
+        away_score: awayScore,
+        status: statusStr,
+        status_display: isHT ? 'HT' : (isFT ? 'FT' : (clock || (isLive ? 'LIVE' : 'Scheduled'))),
+        clock: clock,
+        norra_prediction: m.norra_prediction || null
+    };
+}
 
 // Anonymous client visit telemetry beacon
 function trackPlatformVisit() {
@@ -541,6 +772,13 @@ function processPredictionsData(data) {
     if (data.multi_category_slips) {
         window._multiCategorySlips = data.multi_category_slips;
     }
+    if (data.total_past_predictions !== undefined && data.total_past_predictions !== null) {
+        window._totalPastPredictionsCount = Number(data.total_past_predictions) || 0;
+        const archBadge = document.getElementById('count-archive');
+        if (archBadge && window._totalPastPredictionsCount > 0) {
+            archBadge.textContent = `(${window._totalPastPredictionsCount.toLocaleString()})`;
+        }
+    }
     
     allPredictions = (data.active_predictions || data.predictions || []).map(normalizePredictionOdds);
     pastPredictions = (data.past_predictions || []).map(normalizePredictionOdds);
@@ -581,12 +819,38 @@ function processPredictionsData(data) {
         }
         p.is_steam = Boolean(p.is_steam || p.sharp_action === 'STEAM_MOVE' || p.odds_movement <= -4.0);
 
-        // Canonical league names normalization (e.g. Spanish Primera Division -> La Liga)
+        // Canonical league names & Women's ('W') team nomenclature normalization
+        let isWomensMatch = false;
         if (p.league) {
             const lTrim = p.league.trim();
+            const lLow = lTrim.toLowerCase();
             if (lTrim === 'Primera Division' || lTrim === 'Primera División' || lTrim === 'Spanish Primera División') {
                 p.league = 'La Liga';
             }
+            if (
+                lLow.includes('women') || lLow.includes('femenil') || lLow.includes('feminine') ||
+                lLow.includes('femminile') || lLow.includes('frauen') || lLow.includes('nwsl') ||
+                lLow.includes('liga f') || lLow.includes('concacaf w') || lLow.includes('wafcon') ||
+                /\bwsl\b/.test(lLow) || /(\b|_|\.)w(\.|\b|_)/.test(lLow)
+            ) {
+                isWomensMatch = true;
+            }
+        }
+        if (!isWomensMatch) {
+            const teamsComb = `${p.home || ''} ${p.away || ''}`;
+            if (/\b(W|Women|Women's|Femenil|Féminines|Femminile|Frauen|Ladies)\b/i.test(teamsComb)) {
+                isWomensMatch = true;
+            }
+        }
+
+        function ensureWomensDisplay(name) {
+            if (!name || !isWomensMatch) return name;
+            let t = name.trim();
+            if (/\b(w|women|womens|women's|femenil|femenina|feminine|feminin|femminile|frauen|ladies|damer|damen)\b/i.test(t)) {
+                return t.replace(/\s+women'?s?$/i, ' W');
+            }
+            if (t.endsWith(' (W)')) return t.slice(0, -4).trim() + ' W';
+            return `${t} W`;
         }
 
         // Clean and standardize team display names across external feed inconsistencies
@@ -615,8 +879,8 @@ function processPredictionsData(data) {
             return trimmed;
         }
 
-        if (p.home) p.home = cleanDisplayTeam(p.home);
-        if (p.away) p.away = cleanDisplayTeam(p.away);
+        if (p.home) p.home = ensureWomensDisplay(cleanDisplayTeam(p.home));
+        if (p.away) p.away = ensureWomensDisplay(cleanDisplayTeam(p.away));
         if (p.main) {
             p.main = p.main.replace(/\bCologne\b/gi, '1. FC Köln').replace(/\bFC Koln\b/gi, '1. FC Köln');
         }
@@ -624,11 +888,20 @@ function processPredictionsData(data) {
     }
     
     const dates = getGMTPlus1DateStrings();
+
+    // Helper to get match date string YYYY-MM-DD
+    const getMatchDateKey = (p) => {
+        if (!p) return '';
+        const raw = p.date || p.match_date || '';
+        return String(raw).trim().substring(0, 10);
+    };
+
     // Deduplicate fixtures prioritizing resolved/past outcomes over pending ones
     const seenIds = new Set();
     const combined = [];
     [...pastPredictions, ...allPredictions].forEach(p => {
-        const idKey = String(p.fixture_id || `${p.home}_${p.away}`);
+        const dateKey = getMatchDateKey(p);
+        const idKey = p.fixture_id ? String(p.fixture_id) : `${p.home}_${p.away}_${dateKey}`;
         if (!seenIds.has(idKey)) {
             seenIds.add(idKey);
             combined.push(p);
@@ -637,15 +910,8 @@ function processPredictionsData(data) {
     
     // Set of fixture keys that are already resolved in past predictions
     const resolvedIds = new Set(
-        pastPredictions.map(p => String(p.fixture_id || `${p.home}_${p.away}`))
+        pastPredictions.map(p => p.fixture_id ? String(p.fixture_id) : `${p.home}_${p.away}_${getMatchDateKey(p)}`)
     );
-
-    // Helper to get match date string YYYY-MM-DD
-    const getMatchDateKey = (p) => {
-        if (!p) return '';
-        const raw = p.date || p.match_date || '';
-        return String(raw).trim().substring(0, 10);
-    };
 
     // Strictly separate predictions into their respective date horizons:
     // 1. Today: strictly matching dates.today (GMT+1)
@@ -660,16 +926,47 @@ function processPredictionsData(data) {
         return dt === dates.tomorrow;
     });
 
+    // 4. Yesterday: strictly matching dates.yesterday (GMT+1), with smart fallback to most recent concluded date if yesterday had no fixtures
+    yesterdayPredictions = combined.filter(p => {
+        const dt = getMatchDateKey(p);
+        return dt === dates.yesterday;
+    });
+
+    if (yesterdayPredictions.length === 0 && pastPredictions.length > 0) {
+        const pastBeforeToday = pastPredictions.filter(p => {
+            const dt = getMatchDateKey(p);
+            return dt && dt < dates.today;
+        });
+        if (pastBeforeToday.length > 0) {
+            pastBeforeToday.sort((a, b) => getMatchTimestamp(b) - getMatchTimestamp(a));
+            const latestPastDate = getMatchDateKey(pastBeforeToday[0]);
+            if (latestPastDate) {
+                yesterdayPredictions = pastBeforeToday.filter(p => getMatchDateKey(p) === latestPastDate);
+            }
+        }
+    }
+
+    // Safe fallback: If todayPredictions is empty, keep content populated until today's new picks publish:
+    //   1) Active unplayed matches from allPredictions
+    //   2) Most recent previous matchday (yesterdayPredictions) so the homepage NEVER looks empty!
+    window._todayShowingCarryForward = null;
+    if (todayPredictions.length === 0 && allPredictions.length > 0) {
+        const pendingActive = allPredictions.filter(p => p.status === 'pending');
+        if (pendingActive.length > 0) {
+            todayPredictions = pendingActive;
+        } else {
+            todayPredictions = [...allPredictions];
+        }
+    }
+    if (todayPredictions.length === 0 && yesterdayPredictions.length > 0) {
+        todayPredictions = [...yesterdayPredictions];
+        window._todayShowingCarryForward = getMatchDateKey(yesterdayPredictions[0]) || dates.yesterday;
+    }
+
     // 3. Upcoming Window: fixtures beyond tomorrow (dates > dates.tomorrow)
     futurePredictions = combined.filter(p => {
         const dt = getMatchDateKey(p);
         return dt && dt > dates.tomorrow;
-    });
-
-    // 4. Yesterday: strictly matching dates.yesterday (GMT+1)
-    yesterdayPredictions = combined.filter(p => {
-        const dt = getMatchDateKey(p);
-        return dt === dates.yesterday;
     });
 
     // 5. Older Archive: matches strictly before yesterday
@@ -702,6 +999,51 @@ function processPredictionsData(data) {
     if (countFinishedEl) countFinishedEl.textContent = `(${todayFinished.length})`;
     if (countAllEl) countAllEl.textContent = `(${todayPredictions.length})`;
 
+    // Immediate intelligent sub-view resolution:
+    // Respect user's selected sub-view (persisted in sessionStorage) or default to 'all'
+    // so finished games for the day NEVER vanish unexpectedly!
+    const btnUpcoming = document.getElementById('btn-sub-today-upcoming');
+    const btnFinished = document.getElementById('btn-sub-today-finished');
+    const btnAll = document.getElementById('btn-sub-today-all');
+
+    if (!window._userManuallySelectedSubView) {
+        let savedSub = null;
+        try { savedSub = sessionStorage.getItem('norra_today_subview'); } catch(_) {}
+        if (savedSub && ['all', 'upcoming', 'finished'].includes(savedSub)) {
+            todaySubView = savedSub;
+        } else {
+            todaySubView = 'all';
+        }
+    }
+
+    if (todaySubView === 'all') {
+        if (btnAll) btnAll.classList.add('active');
+        if (btnUpcoming) btnUpcoming.classList.remove('active');
+        if (btnFinished) btnFinished.classList.remove('active');
+    } else if (todaySubView === 'upcoming') {
+        if (todayUpcoming.length === 0 && todayPredictions.length > 0) {
+            todaySubView = 'all';
+            if (btnAll) btnAll.classList.add('active');
+            if (btnUpcoming) btnUpcoming.classList.remove('active');
+            if (btnFinished) btnFinished.classList.remove('active');
+        } else {
+            if (btnUpcoming) btnUpcoming.classList.add('active');
+            if (btnAll) btnAll.classList.remove('active');
+            if (btnFinished) btnFinished.classList.remove('active');
+        }
+    } else if (todaySubView === 'finished') {
+        if (todayFinished.length === 0 && todayPredictions.length > 0) {
+            todaySubView = 'all';
+            if (btnAll) btnAll.classList.add('active');
+            if (btnUpcoming) btnUpcoming.classList.remove('active');
+            if (btnFinished) btnFinished.classList.remove('active');
+        } else {
+            if (btnFinished) btnFinished.classList.add('active');
+            if (btnUpcoming) btnUpcoming.classList.remove('active');
+            if (btnAll) btnAll.classList.remove('active');
+        }
+    }
+
     // Update main navigation tab badge counts
     const countTodayNav = document.getElementById('count-today');
     const countTomorrowNav = document.getElementById('count-tomorrow');
@@ -709,6 +1051,15 @@ function processPredictionsData(data) {
     if (countTodayNav) countTodayNav.textContent = `(${todayPredictions.length})`;
     if (countTomorrowNav) countTomorrowNav.textContent = `(${tomorrowPredictions.length})`;
     if (countYesterdayNav) countYesterdayNav.textContent = `(${yesterdayPredictions.length})`;
+
+    // Auto-switch to tomorrow if today has no matches but tomorrow does
+    if (currentView === 'active' && todayPredictions.length === 0 && tomorrowPredictions.length > 0) {
+        currentView = 'tomorrow';
+        const btnActive = document.getElementById('btn-active-predictions');
+        const btnTomorrow = document.getElementById('btn-tomorrow-predictions');
+        if (btnActive) btnActive.classList.remove('active');
+        if (btnTomorrow) btnTomorrow.classList.add('active');
+    }
 
     if (statsWidget) statsWidget.style.display = 'block';
     
@@ -751,14 +1102,23 @@ function processPredictionsData(data) {
         renderGrid();
     }
     
-    // Perform an initial tab-flip pass once after data hydration to guarantee mobile DOM cards render
-    if (!window._initialRepaintDone && todayPredictions.length > 0) {
-        window._initialRepaintDone = true;
-        setTimeout(() => {
+    // Guarantee cards paint on first load (mobile often skips first composite until tab switch)
+    if (todayPredictions.length > 0 || allPredictions.length > 0 || tomorrowPredictions.length > 0) {
+        try {
+            if (typeof renderGrid === 'function') renderGrid();
+        } catch (_) {}
+        if (!window._initialRepaintDone) {
+            window._initialRepaintDone = true;
             if (typeof window.triggerDOMRepaintFlip === 'function') {
                 window.triggerDOMRepaintFlip();
             }
-        }, 150);
+            setTimeout(() => {
+                try {
+                    if (typeof renderGrid === 'function') renderGrid();
+                    if (typeof window.triggerDOMRepaintFlip === 'function') window.triggerDOMRepaintFlip();
+                } catch (_) {}
+            }, 400);
+        }
     }
     
     if (typeof computePerformanceStats === 'function') {
@@ -783,17 +1143,21 @@ async function fetchPredictions(retryCount = 0) {
     // 1. Instant Stale-While-Revalidate Hydration with 5-minute TTL check
     const PREDICTIONS_CACHE_TTL_MS = 5 * 60 * 1000;
     if (allPredictions.length === 0) {
+        let hydratedFromLocal = false;
         try {
             const cached = localStorage.getItem('cached_predictions');
             const cachedTs = parseInt(localStorage.getItem('cached_predictions_ts') || '0', 10);
             const now = Date.now();
             if (cached && (now - cachedTs < PREDICTIONS_CACHE_TTL_MS)) {
                 const cachedData = JSON.parse(cached);
-                if (cachedData && (cachedData.predictions || cachedData.active_predictions || cachedData.past_predictions)) {
+                if (_isPredictionsBundleFresh(cachedData, 36) && (cachedData.predictions || cachedData.active_predictions || cachedData.past_predictions)) {
                     processPredictionsData(cachedData);
+                    hydratedFromLocal = true;
+                } else {
+                    localStorage.removeItem('cached_predictions');
+                    localStorage.removeItem('cached_predictions_ts');
                 }
             } else if (cached && (now - cachedTs >= PREDICTIONS_CACHE_TTL_MS)) {
-                // Remove expired cache to prevent showing stale hours-old predictions
                 try {
                     localStorage.removeItem('cached_predictions');
                     localStorage.removeItem('cached_predictions_ts');
@@ -802,11 +1166,13 @@ async function fetchPredictions(retryCount = 0) {
         } catch (cacheErr) {
             console.warn('Error parsing local cache:', cacheErr);
         }
+        // NOTE: Do NOT race static /predictions.json ahead of the live backend API;
+        // stale static bundles (e.g. previous month) would flash on initial load before refresh.
     }
     
     try {
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 60000); // 60s network limit (generous for Render cloud cold starts)
+        const timeoutId = setTimeout(() => controller.abort(), 12000); // 12s fast network limit (never blocks UI)
         
         const response = await fetch(`${BACKEND_URL}/predictions?_t=${Date.now()}`, {
             signal: controller.signal,
@@ -826,11 +1192,19 @@ async function fetchPredictions(retryCount = 0) {
         localStorage.setItem('cached_predictions', JSON.stringify(data));
         localStorage.setItem('cached_predictions_ts', Date.now().toString());
         processPredictionsData(data);
+        if (!window._networkRepaintDone && (todayPredictions.length > 0 || allPredictions.length > 0)) {
+            window._networkRepaintDone = true;
+            setTimeout(() => {
+                if (typeof window.triggerDOMRepaintFlip === 'function') {
+                    window.triggerDOMRepaintFlip();
+                }
+            }, 100);
+        }
         
     } catch (err) {
         console.warn('Beacon backend sync note (attempt ' + (retryCount + 1) + '):', err);
         
-        // Fast Fallback: If Render backend is sleeping or spinning up, immediately load static predictions.json from frontend CDN
+        // Fast Fallback: If cloud backend is sleeping or spinning up, immediately load static predictions.json from frontend CDN
         if (allPredictions.length === 0) {
             try {
                 const staticResp = await fetch(`/predictions.json?_t=${Date.now()}`, {
@@ -842,10 +1216,20 @@ async function fetchPredictions(retryCount = 0) {
                 });
                 if (staticResp.ok) {
                     const staticData = await staticResp.json();
-                    if (staticData && (staticData.predictions || staticData.active_predictions)) {
+                    if (_isPredictionsBundleFresh(staticData, 36) && (staticData.predictions || staticData.active_predictions)) {
                         _lastPredictionsFetchTime = Date.now();
                         processPredictionsData(staticData);
+                        if (!window._networkRepaintDone && (todayPredictions.length > 0 || allPredictions.length > 0)) {
+                            window._networkRepaintDone = true;
+                            setTimeout(() => {
+                                if (typeof window.triggerDOMRepaintFlip === 'function') {
+                                    window.triggerDOMRepaintFlip();
+                                }
+                            }, 100);
+                        }
                         console.log('Loaded fresh predictions from static edge bundle while backend wakes up.');
+                    } else {
+                        console.warn('[Fallback] Skipped stale static predictions.json bundle.');
                     }
                 }
             } catch (staticErr) {
@@ -859,7 +1243,7 @@ async function fetchPredictions(retryCount = 0) {
                 if (skeleton) {
                     skeleton.innerHTML = `
                         <div style="grid-column: 1/-1; text-align: center; padding: 3rem 1rem;">
-                            <div style="font-size: 2.2rem; margin-bottom: 0.8rem; animation: pulse 1.5s infinite;">🛰️</div>
+                            <div style="font-size: 2.2rem; margin-bottom: 0.8rem; animation: pulse 1.5s infinite;"><i class="ph ph-globe-hemisphere-west norra-ph" aria-hidden="true"></i></div>
                             <h4 style="font-family: 'Orbitron'; color: var(--accent); margin-bottom: 0.4rem;">Connecting to Beacon Engine...</h4>
                             <p style="opacity: 0.7; font-size: 0.8rem; max-width: 360px; margin: 0 auto 1rem;">Waking up prediction cloud server (attempt ${retryCount + 1}/5)...</p>
                         </div>
@@ -869,10 +1253,10 @@ async function fetchPredictions(retryCount = 0) {
             } else {
                 grid.innerHTML = `
                     <div class="error-state" style="text-align: center; padding: 4rem 1rem;">
-                        <div style="font-size: 2.5rem; margin-bottom: 1rem;">📡</div>
+                        <div style="font-size: 2.5rem; margin-bottom: 1rem;"><i class="ph ph-broadcast norra-ph" aria-hidden="true"></i></div>
                         <h3 style="font-family: 'Orbitron'; color: var(--accent); margin-bottom: 0.5rem;">Beacon Offline</h3>
                         <p style="opacity: 0.7; max-width: 400px; margin: 0 auto 1.5rem; font-size: 0.85rem;">The prediction server took too long to respond. Tap below to reconnect.</p>
-                        <button onclick="fetchPredictions(0)" class="page-btn" style="background: var(--accent); color: var(--bg-dark); cursor: pointer; padding: 10px 20px; border-radius: 20px; font-weight: bold; border: none;">⚡ Reconnect Now</button>
+                        <button onclick="fetchPredictions(0)" class="page-btn" style="background: var(--accent); color: var(--bg-dark); cursor: pointer; padding: 10px 20px; border-radius: 20px; font-weight: bold; border: none;"><i class="ph ph-lightning norra-ph" aria-hidden="true"></i> Reconnect Now</button>
                     </div>
                 `;
             }
@@ -884,6 +1268,8 @@ async function fetchPredictions(retryCount = 0) {
 }
 
 function switchTodaySubView(subView) {
+    window._userManuallySelectedSubView = true;
+    try { sessionStorage.setItem('norra_today_subview', subView); } catch(_) {}
     todaySubView = subView;
     activeFilter = 'All';
     currentPage = 1;
@@ -896,7 +1282,11 @@ function switchTodaySubView(subView) {
     if (btnAll) btnAll.classList.toggle('active', subView === 'all');
     
     renderFilters();
-    renderGrid();
+    window.requestAnimationFrame(() => {
+        renderGrid();
+        const grid = document.getElementById('prediction-grid');
+        if (grid) void grid.offsetHeight;
+    });
 }
 
 function switchYesterdaySubView(subView) {
@@ -1016,6 +1406,9 @@ function switchView(view) {
         renderFilters();
         renderGrid();
         if (typeof computeDailyStats === 'function') computeDailyStats();
+        if (typeof window.triggerDOMRepaintFlip === 'function') {
+            setTimeout(window.triggerDOMRepaintFlip, 40);
+        }
     } else if (view === 'live') {
         const livescoreLauncher = document.getElementById('livescore-launcher-container');
         if (livescoreLauncher) livescoreLauncher.style.display = 'none';
@@ -1427,7 +1820,22 @@ function renderGrid() {
 
     grid.innerHTML = '';
 
-    const filtered = getActiveViewFilteredPredictions();
+    let filtered = getActiveViewFilteredPredictions();
+
+    // Instant Available Games Hydration Fallback:
+    // If the active upcoming subview is empty but matches exist for today, automatically display all today's matches
+    // without requiring manual user interaction or showing an empty state with a count mismatch.
+    if (!window._isFlipping && filtered.length === 0 && currentView === 'active' && todaySubView === 'upcoming' && todayPredictions.length > 0 && activeFilter === 'All' && !frontendSearchQuery) {
+        todaySubView = 'all';
+        const btnUpcoming = document.getElementById('btn-sub-today-upcoming');
+        const btnAll = document.getElementById('btn-sub-today-all');
+        if (btnUpcoming) btnUpcoming.classList.remove('active');
+        if (btnAll) btnAll.classList.add('active');
+        filtered = getActiveViewFilteredPredictions();
+    } else if (!window._isFlipping && filtered.length === 0 && currentView === 'active' && todayPredictions.length === 0 && tomorrowPredictions.length > 0 && activeFilter === 'All' && !frontendSearchQuery) {
+        switchView('tomorrow');
+        return;
+    }
 
     // Update Concluded Games Summary Banner
     updateConcludedGamesSummary(filtered);
@@ -1439,7 +1847,7 @@ function renderGrid() {
                     <div style="font-size: 2.2rem; margin-bottom: 0.8rem;">⌛</div>
                     <h4 style="font-family: 'Orbitron'; color: var(--accent); margin-bottom: 0.4rem;">No Upcoming Matches Right Now</h4>
                     <p style="opacity: 0.7; font-size: 0.85rem; max-width: 380px; margin: 0 auto 1.2rem;">All scheduled matches for today have concluded or kicked off. Tap below to inspect results.</p>
-                    <button onclick="switchTodaySubView('all')" class="action-btn" style="padding: 8px 20px; border-radius: 20px; font-weight: bold; cursor: pointer;">🌐 View All Today's Matches (${todayPredictions.length})</button>
+                    <button onclick="switchTodaySubView('all')" class="action-btn" style="padding: 8px 20px; border-radius: 20px; font-weight: bold; cursor: pointer;"><i class="ph ph-globe norra-ph" aria-hidden="true"></i> View All Today's Matches (${todayPredictions.length})</button>
                 </div>
             `;
         } else {
@@ -1456,6 +1864,15 @@ function renderGrid() {
 
     const paginated = filtered.slice((currentPage - 1) * effectivePageSize, currentPage * effectivePageSize);
     
+    // Render Carry-Forward Notice when previous matchday is holding the Today tab until today's new slate publishes
+    if (currentView === 'active' && window._todayShowingCarryForward && paginated.length > 0) {
+        const cfBanner = document.createElement('div');
+        cfBanner.className = 'carry-forward-sync-banner';
+        cfBanner.style.cssText = 'grid-column: 1 / -1; margin: 0 0 10px 0; padding: 9px 14px; border-radius: 10px; background: rgba(14, 165, 233, 0.10); border: 1px solid rgba(56, 189, 248, 0.28); color: #bae6fd; font-size: 0.78rem; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;';
+        cfBanner.innerHTML = `<span><i class="ph ph-globe-hemisphere-west norra-ph" aria-hidden="true"></i> <strong>Syncing Today's New Picks</strong> — Showing latest verified matchday (<strong>${window._todayShowingCarryForward}</strong>) until new fixtures publish.</span><span style="font-size:0.70rem; opacity:0.8;">Auto-updates live</span>`;
+        grid.appendChild(cfBanner);
+    }
+
     // Render Norra-style Column Header Row
     if (paginated.length > 0) {
         const tableHeader = document.createElement('div');
@@ -1481,7 +1898,7 @@ function renderGrid() {
                 // Add a stylish date group header
                 const header = document.createElement('div');
                 header.className = 'archive-date-group-header';
-                header.innerHTML = `📅 <span>${formatArchiveDate(matchDateOnly)}</span>`;
+                header.innerHTML = `<i class="ph ph-calendar norra-ph" aria-hidden="true"></i> <span>${formatArchiveDate(matchDateOnly)}</span>`;
                 grid.appendChild(header);
             }
             
@@ -1601,23 +2018,54 @@ function renderDailyBankerTicket(pool) {
         ticketBadge = catData.badge || ticketBadge;
         combinedOdds = parseFloat(catData.combined_odds) || 1.0;
         if (Array.isArray(catData.legs) && catData.legs.length >= 2) {
-            selectedBankers = catData.legs.map(leg => ({
-                fixture_id: leg.fixture_id,
-                home: leg.home,
-                away: leg.away,
-                league: leg.league || 'Global League',
-                main: leg.pick,
-                conf: leg.conf || '85%',
-                odds: parseFloat(leg.odds) || 1.45,
-                status: leg.status || 'pending',
-                live_status: leg.live_status || '',
-                display_clock: leg.display_clock || '',
-                date: leg.date || leg.match_date || '',
-                time: leg.time || leg.kickoff || '',
-                has_ev_edge: Boolean(leg.has_ev_edge),
-                ev_margin: leg.ev_margin || 0,
-                ev_badge: leg.ev_badge || ''
-            }));
+            const norm = (s) => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+            const allAvailable = [
+                ...(Array.isArray(todayPredictions) ? todayPredictions : []),
+                ...(Array.isArray(allPredictions) ? allPredictions : []),
+                ...(Array.isArray(pastPredictions) ? pastPredictions : []),
+                ...(Array.isArray(pool) ? pool : [])
+            ];
+
+            selectedBankers = catData.legs.map(leg => {
+                const legHome = norm(leg.home);
+                const legAway = norm(leg.away);
+                const matched = allAvailable.find(p => {
+                    if (leg.fixture_id && p.fixture_id && String(p.fixture_id) === String(leg.fixture_id)) return true;
+                    const pHome = norm(p.home);
+                    const pAway = norm(p.away);
+                    return (legHome && legAway && (pHome.includes(legHome) || legHome.includes(pHome)) && (pAway.includes(legAway) || legAway.includes(pAway)));
+                });
+
+                let status = (matched && matched.status) || leg.status || 'pending';
+                let homeScore = (matched && (matched.actual_home_goals !== undefined && matched.actual_home_goals !== null ? matched.actual_home_goals : matched.home_score)) !== undefined ? (matched.actual_home_goals ?? matched.home_score) : leg.home_score;
+                let awayScore = (matched && (matched.actual_away_goals !== undefined && matched.actual_away_goals !== null ? matched.actual_away_goals : matched.away_score)) !== undefined ? (matched.actual_away_goals ?? matched.away_score) : leg.away_score;
+                let score = (matched && matched.score) || (homeScore !== undefined && awayScore !== undefined && homeScore !== null && awayScore !== null ? `${homeScore}-${awayScore}` : (leg.score || ''));
+                let live_status = (matched && matched.live_status) || leg.live_status || '';
+                let display_clock = (matched && matched.display_clock) || leg.display_clock || '';
+
+                return {
+                    fixture_id: leg.fixture_id || (matched && matched.fixture_id),
+                    home: leg.home,
+                    away: leg.away,
+                    league: leg.league || (matched && matched.league) || 'Global League',
+                    main: leg.pick,
+                    conf: leg.conf || (matched && matched.conf) || '85%',
+                    odds: parseFloat(leg.odds || (matched && matched.odds)) || 1.45,
+                    status: status,
+                    home_score: homeScore,
+                    away_score: awayScore,
+                    actual_home_goals: matched ? matched.actual_home_goals : leg.actual_home_goals,
+                    actual_away_goals: matched ? matched.actual_away_goals : leg.actual_away_goals,
+                    score: score,
+                    live_status: live_status,
+                    display_clock: display_clock,
+                    date: leg.date || leg.match_date || (matched && matched.date) || '',
+                    time: leg.time || leg.kickoff || (matched && matched.time) || '',
+                    has_ev_edge: Boolean(leg.has_ev_edge || (matched && matched.has_ev_edge)),
+                    ev_margin: leg.ev_margin || (matched && matched.ev_margin) || 0,
+                    ev_badge: leg.ev_badge || (matched && matched.ev_badge) || ''
+                };
+            });
         }
     }
 
@@ -1661,6 +2109,14 @@ function renderDailyBankerTicket(pool) {
         } else if (currentCat === 'safe_accumulator') {
             ticketTitle = "Value Safe Accumulator Ticket";
             ticketBadge = "🚀 Safe Acca";
+        } else if (currentCat === 'precision_90') {
+            const cushionMatches = sorted.filter(p => {
+                const m = (p.main || '').toLowerCase();
+                return m.includes('1x') || m.includes('x2') || m.includes('12') || m.includes('dnb') || m.includes('+1.5') || m.includes('over 1.5') || m.includes('under 3.5');
+            });
+            if (cushionMatches.length >= 2) candidates = cushionMatches;
+            ticketTitle = "90% Precision Lock Ticket";
+            ticketBadge = "🎯 90% Cushion";
         } else {
             ticketTitle = "VIP 2-Game Golden Double Ticket";
             ticketBadge = "⭐ VIP Banker";
@@ -1788,7 +2244,7 @@ function renderDailyBankerTicket(pool) {
                 <div class="banker-header-right" style="display: flex; align-items: center; gap: 8px;">
                     <div class="banker-odds-pill">
                         <span class="banker-odds-lbl">Total Odds:</span>
-                        <span class="banker-odds-val">${formatOdds(combinedOdds, true)}${isBankerWon ? ' <span class="past-status-badge status-won" style="font-size: 0.61rem; padding: 1px 5px; margin-left: 4px;">HIT ✅</span>' : ''}</span>
+                        <span class="banker-odds-val">${formatOdds(combinedOdds, true)}${isBankerWon ? ' <span class="past-status-badge status-won" style="font-size: 0.61rem; padding: 1px 5px; margin-left: 4px;">HIT <i class="ph ph-check-circle norra-ph" aria-hidden="true"></i></span>' : ''}</span>
                     </div>
                     <div id="banker-toggle-badge" class="banker-toggle-badge" title="Click to expand/collapse ticket">
                         <span id="banker-toggle-text">${isExpanded ? 'Close' : 'Open'}</span>
@@ -1805,9 +2261,10 @@ function renderDailyBankerTicket(pool) {
 
             <!-- Multi-Category Filter Switcher Pills -->
             <div class="banker-category-pills" style="display: flex; gap: 5px; margin: 5px 0 4px; flex-wrap: wrap;">
-                <button type="button" class="banker-cat-pill" onclick="switchBankerCategory('golden_double', event)" style="padding: 3px 8px; border-radius: 16px; font-size: 10px; font-weight: 700; cursor: pointer; transition: all 0.2s ease; ${currentCat === 'golden_double' ? 'background: #e11b22; color: #fff; border: 1px solid #e11b22; box-shadow: 0 0 8px rgba(225,27,34,0.4);' : 'background: rgba(255,255,255,0.05); color: var(--text-muted); border: 1px solid rgba(255,255,255,0.08);'}">⭐ Golden Double</button>
-                <button type="button" class="banker-cat-pill" onclick="switchBankerCategory('safe_accumulator', event)" style="padding: 3px 8px; border-radius: 16px; font-size: 10px; font-weight: 700; cursor: pointer; transition: all 0.2s ease; ${currentCat === 'safe_accumulator' ? 'background: #10b981; color: #fff; border: 1px solid #10b981; box-shadow: 0 0 8px rgba(16,185,129,0.4);' : 'background: rgba(255,255,255,0.05); color: var(--text-muted); border: 1px solid rgba(255,255,255,0.08);'}">🚀 Safe Acca</button>
-                <button type="button" class="banker-cat-pill" onclick="switchBankerCategory('goals_express', event)" style="padding: 3px 8px; border-radius: 16px; font-size: 10px; font-weight: 700; cursor: pointer; transition: all 0.2s ease; ${currentCat === 'goals_express' ? 'background: #f59e0b; color: #fff; border: 1px solid #f59e0b; box-shadow: 0 0 8px rgba(245,158,11,0.4);' : 'background: rgba(255,255,255,0.05); color: var(--text-muted); border: 1px solid rgba(255,255,255,0.08);'}">🔥 Goals Express</button>
+                <button type="button" class="banker-cat-pill ${currentCat === 'precision_90' ? 'active-sky' : ''}" onclick="switchBankerCategory('precision_90', event)"><i class="ph ph-target norra-ph" aria-hidden="true"></i> 90% Lock</button>
+                <button type="button" class="banker-cat-pill ${currentCat === 'golden_double' ? 'active-red' : ''}" onclick="switchBankerCategory('golden_double', event)"><i class="ph ph-star norra-ph" aria-hidden="true"></i> Golden Double</button>
+                <button type="button" class="banker-cat-pill ${currentCat === 'safe_accumulator' ? 'active-emerald' : ''}" onclick="switchBankerCategory('safe_accumulator', event)"><i class="ph ph-rocket-launch norra-ph" aria-hidden="true"></i> Safe Acca</button>
+                <button type="button" class="banker-cat-pill ${currentCat === 'goals_express' ? 'active-amber' : ''}" onclick="switchBankerCategory('goals_express', event)"><i class="ph ph-flame norra-ph" aria-hidden="true"></i> Goals Express</button>
             </div>
 
             <!-- Quantitative Expected Value & Kelly Sizing Banner -->
@@ -1818,10 +2275,10 @@ function renderDailyBankerTicket(pool) {
                 return `
                 <div class="banker-quant-strip">
                     <span class="banker-quant-ev">
-                        <span>⚡</span> Shin Edge: <strong>+${evVal}% EV</strong>
+                        <span><i class="ph ph-lightning norra-ph" aria-hidden="true"></i></span> Shin Edge: <strong>+${evVal}% EV</strong>
                     </span>
                     <span class="banker-quant-stake">
-                        <span>💰</span> Recommended Stake: <strong>${kellyVal}% Bankroll (Quarter-Kelly)</strong>
+                        <span><i class="ph ph-coins norra-ph" aria-hidden="true"></i></span> Recommended Stake: <strong>${kellyVal}% Bankroll (Quarter-Kelly)</strong>
                     </span>
                 </div>
                 `;
@@ -1830,20 +2287,29 @@ function renderDailyBankerTicket(pool) {
             <div id="banker-ticket-body" class="banker-ticket-body ${isExpanded ? '' : 'collapsed'}">
                 <div class="banker-matches-list" style="margin-top: 0.4rem;">
                     ${selectedBankers.map(b => {
-                        let legStatusHtml = '<span class="status-pending-badge">⏳ Upcoming</span>';
+                        let scoreText = '';
+                        if (b.score) {
+                            scoreText = `(${b.score})`;
+                        } else if (b.actual_home_goals !== undefined && b.actual_home_goals !== null && b.actual_away_goals !== undefined && b.actual_away_goals !== null) {
+                            scoreText = `(${b.actual_home_goals}-${b.actual_away_goals})`;
+                        } else if (b.home_score !== undefined && b.home_score !== null && b.away_score !== undefined && b.away_score !== null) {
+                            scoreText = `(${b.home_score}-${b.away_score})`;
+                        }
+
+                        let legStatusHtml = '<span class="banker-leg-status banker-leg-pending">⏳ Upcoming</span>';
                         if (b.status === 'won') {
-                            legStatusHtml = '<span class="past-status-badge status-won">✅ Won</span>';
+                            legStatusHtml = `<span class="banker-leg-status banker-leg-won"><i class="ph ph-check-circle norra-ph" aria-hidden="true"></i> Won ${scoreText}</span>`;
                         } else if (b.status === 'lost') {
-                            legStatusHtml = '<span class="past-status-badge status-lost">❌ Lost</span>';
+                            legStatusHtml = `<span class="banker-leg-status banker-leg-lost"><i class="ph ph-x-circle norra-ph" aria-hidden="true"></i> Lost ${scoreText}</span>`;
                         } else if (b.live_status === 'live' || b.live_status === 'halftime') {
-                            legStatusHtml = `<span class="score-label-mini live"><span class="live-pulsing-dot-tiny"></span> ${b.display_clock || 'In-Play'}</span>`;
+                            legStatusHtml = `<span class="banker-leg-status banker-leg-live"><span class="live-pulsing-dot-tiny"></span> ${b.display_clock || 'In-Play'} ${scoreText}</span>`;
                         }
                         // Single analytical badge rule: Steam OR EV (Never both, zero eye strain)
                         let singleBankerBadge = '';
                         if (b.is_steam || b.sharp_action === 'STEAM_MOVE') {
-                            singleBankerBadge = `<span class="sharp-money-badge" style="font-size: 10px; padding: 1.5px 6px;">📉 Steam</span>`;
+                            singleBankerBadge = `<span class="sharp-money-badge" style="font-size: 10px; padding: 1.5px 6px;"><i class="ph ph-trend-down norra-ph" aria-hidden="true"></i> Steam</span>`;
                         } else if (b.has_ev_edge || (b.ev_margin && b.ev_margin > 0)) {
-                            singleBankerBadge = `<span class="ev-edge-badge" style="font-size: 10px; padding: 1.5px 6px;">⚡ +${b.ev_margin || 3.5}% EV</span>`;
+                            singleBankerBadge = `<span class="ev-edge-badge" style="font-size: 10px; padding: 1.5px 6px;"><i class="ph ph-lightning norra-ph" aria-hidden="true"></i> +${b.ev_margin || 3.5}% EV</span>`;
                         }
 
                         const dates = getGMTPlus1DateStrings();
@@ -1888,12 +2354,17 @@ function renderDailyBankerTicket(pool) {
 
                 ${(() => {
                     const catSlip = window._multiCategorySlips && window._multiCategorySlips[currentCat];
-                    const catSlipCodes = (catSlip && catSlip.booking_codes) || null;
-                    const hasCatCodes = catSlipCodes && typeof catSlipCodes === 'object' && Object.values(catSlipCodes).some(c => {
-                        const val = typeof c === 'string' ? c : (c && c.code ? c.code : '');
-                        return val && !isFakeCode(val);
-                    });
-                    const slipCodes = hasCatCodes ? catSlipCodes : ((currentCat === 'golden_double' && window._currentBookingCodes) ? window._currentBookingCodes : (catSlipCodes || {}));
+                    const catSlipCodes = (catSlip && catSlip.booking_codes) || {};
+                    // Strict tab isolation: never cross-fallback to window._currentBookingCodes (which belongs to the lower remaining-slate card)
+                    const slipCodes = (catSlipCodes && typeof catSlipCodes === 'object') ? catSlipCodes : {};
+                    const slipLegCount = (catSlip && Array.isArray(catSlip.legs) && catSlip.legs.length) ? catSlip.legs.length : selectedBankers.length;
+                    const catLabels = {
+                        precision_90: '90% Lock',
+                        golden_double: 'Golden Double',
+                        safe_accumulator: 'Safe Acca',
+                        goals_express: 'Goals Express'
+                    };
+                    const catTitle = catLabels[currentCat] || 'Banker Slip';
                     const bms = [
                         { key: 'sportybet', name: 'SportyBet', badge: '🔴', url: 'https://www.sportybet.com/ng/?shareCode=' },
                         { key: 'bet9ja', name: 'Bet9ja', badge: '🟢', url: 'https://sports.bet9ja.com/mobile/betslip?bookABetCode=' },
@@ -1916,20 +2387,20 @@ function renderDailyBankerTicket(pool) {
 
                     if (!activePills) {
                         return `
-                            <div class="banker-booking-bar empty-codes" style="margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: rgba(255, 255, 255, 0.03); border: 1px dashed rgba(255, 255, 255, 0.12);">
+                            <div class="banker-booking-bar empty-codes">
                                 <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
-                                    <div class="banker-booking-label" style="margin-bottom: 0;">🎟️ Live Sportsbook Codes</div>
-                                    <button class="btn-banker-refresh-codes" onclick="generateBankerLiveCodes('${currentCat}')" title="Generate fresh codes for this combo" style="background: rgba(16,185,129,0.15); color: #10b981; border: 1px solid rgba(16,185,129,0.3); border-radius: 12px; font-size: 11px; font-weight: 700; padding: 4px 10px; cursor: pointer; transition: all 0.2s ease;">⚡ Generate Live Codes</button>
+                                    <div class="banker-booking-label" style="margin-bottom: 0;"><i class="ph ph-ticket norra-ph" aria-hidden="true"></i> Live Sportsbook Codes</div>
+                                    <button class="btn-banker-refresh-codes" onclick="generateBankerLiveCodes('${currentCat}')" title="Generate fresh codes for this combo">⚡ Generate Live Codes</button>
                                 </div>
-                                <div style="font-size: 11px; color: var(--text-muted); opacity: 0.85; margin-top: 5px;">No active codes booked yet for this combo today. Click above to book live across SportyBet, MSport & Football.com.</div>
+                                <div class="banker-empty-codes-hint">No active codes booked yet for this combo today. Click above to book live across SportyBet, MSport &amp; Football.com.</div>
                             </div>
                         `;
                     }
                     return `
                         <div class="banker-booking-bar">
                             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-                                <div class="banker-booking-label" style="margin-bottom: 0;">🎟️ 1-Click Ticket Booking Codes</div>
-                                <button class="btn-banker-refresh-codes" onclick="generateBankerLiveCodes('${currentCat}')" title="Re-book fresh codes for these picks" style="background: rgba(16,185,129,0.15); color: #10b981; border: 1px solid rgba(16,185,129,0.3); border-radius: 12px; font-size: 10px; font-weight: 700; padding: 2px 8px; cursor: pointer;">⚡ Re-Generate Live</button>
+                                <div class="banker-booking-label" style="margin-bottom: 0;"><i class="ph ph-ticket norra-ph" aria-hidden="true"></i> ${catTitle} Codes (${slipLegCount} ${slipLegCount === 1 ? 'Pick' : 'Picks'})</div>
+                                <button class="btn-banker-refresh-codes compact" onclick="generateBankerLiveCodes('${currentCat}')" title="Re-book fresh codes for these picks">⚡ Re-Generate Live</button>
                             </div>
                             <div class="banker-booking-pills-row">
                                 ${activePills}
@@ -2022,14 +2493,15 @@ function renderBookingCodesCard(codes) {
     const masterMsport = isFakeCode(rawMsport) ? '' : rawMsport.trim().toUpperCase();
     const primaryMasterCode = masterSporty || masterMsport || '';
     const primaryMasterName = masterSporty ? 'SportyBet' : 'MSport';
+    const masterCount = Number(sportyData.matches_count || msportData.matches_count || 0);
 
     container.innerHTML = `
         <div class="booking-codes-card ${isCollapsed ? 'is-collapsed' : ''}">
             <div class="booking-codes-header" onclick="toggleBookingWidgetAccordion(event)" title="Toggle Booking Codes Widget">
                 <div class="booking-title-group" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-                    <span class="booking-badge">🎟️ Booking Codes</span>
+                    <span class="booking-badge"><i class="ph ph-ticket norra-ph" aria-hidden="true"></i> Daily Slate Codes${masterCount > 0 ? ` (${masterCount} Games)` : ''}</span>
                     ${primaryMasterCode ? `
-                        <span class="booking-header-pill" onclick="event.stopPropagation(); copySingleBookingCode('${primaryMasterCode}', '${primaryMasterName}', this);" title="Click to copy ${primaryMasterName} master code" style="cursor: pointer; background: rgba(225, 27, 34, 0.18); color: #f87171; border: 1px solid rgba(225, 27, 34, 0.4); padding: 2px 8px; border-radius: 12px; font-size: 11px; font-weight: 700; font-family: monospace;">
+                        <span class="booking-header-pill" onclick="event.stopPropagation(); copySingleBookingCode('${primaryMasterCode}', '${primaryMasterName}', this);" title="Click to copy ${primaryMasterName} slate code" style="cursor: pointer; background: rgba(225, 27, 34, 0.18); color: #f87171; border: 1px solid rgba(225, 27, 34, 0.4); padding: 2px 8px; border-radius: 12px; font-size: 11px; font-weight: 700; font-family: monospace;">
                             🔴 ${primaryMasterCode}
                         </span>
                     ` : ''}
@@ -2293,6 +2765,9 @@ async function generateBankerLiveCodes(catId) {
                     showToast('✅ Fresh ticket registered live!', 'success');
                 }
             }
+            if (typeof renderDailyBankerWins === 'function') {
+                renderDailyBankerWins();
+            }
         } else {
             throw new Error(data.message || 'Booking generation failed');
         }
@@ -2383,7 +2858,7 @@ function copyBankerTicket() {
     text += `🔥 TOTAL COMBINED ODDS: @ ${totalOdds.toFixed(2)}\n`;
     text += `📊 Selections: ${list.length} High-Precision Banker Picks\n`;
     text += `🤖 Model Precision: Calibrated Mathematical Probability\n`;
-    text += `📡 View live telemetry: https://mynorra.xyz`;
+    text += `📡 View live stats: https://mynorra.xyz`;
 
     if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(text).then(() => {
@@ -2417,11 +2892,11 @@ function toggleDailyBankerWins(event) {
     if (isHidden) {
         content.style.display = 'block';
         if (sec) sec.classList.remove('collapsed');
-        if (arrow) arrow.textContent = '▲';
+        if (arrow) arrow.textContent = '▲ Hide Slips';
     } else {
         content.style.display = 'none';
         if (sec) sec.classList.add('collapsed');
-        if (arrow) arrow.textContent = '▼';
+        if (arrow) arrow.textContent = '▼ View Slips';
     }
 }
 window.toggleDailyBankerWins = toggleDailyBankerWins;
@@ -2474,6 +2949,97 @@ async function renderDailyBankerWins() {
     }
 
 const DEFAULT_FROZEN_BANKER_WINS = [
+    {
+        "id": "banker_win_2026-11-02",
+        "raw_date": "2026-11-02",
+        "date_str": "Nov 02, 2026",
+        "title": "VIP Banker Ticket (Nov 02, 2026)",
+        "status": "won",
+        "is_today": false,
+        "combined_odds": 2.21,
+        "legs": [
+            { "home": "Mjällby AIF", "away": "Kalmar FF", "pick": "Mjällby AIF Win or Draw (1X)", "odds": 1.47, "score": "0-0", "status": "won" },
+            { "home": "GAIS", "away": "AIK", "pick": "Both Teams to Score (GG)", "odds": 1.50, "score": "2-1", "status": "won" }
+        ]
+    },
+    {
+        "id": "banker_win_2026-11-01",
+        "raw_date": "2026-11-01",
+        "date_str": "Nov 01, 2026",
+        "title": "VIP Banker Ticket (Nov 01, 2026)",
+        "status": "won",
+        "is_today": false,
+        "combined_odds": 1.98,
+        "legs": [
+            { "home": "Grêmio", "away": "Atlético-MG", "pick": "Grêmio Win or Draw (1X)", "odds": 1.32, "score": "2-0", "status": "won" },
+            { "home": "Nashville SC", "away": "Red Bull New York", "pick": "Both Teams to Score (GG)", "odds": 1.50, "score": "3-2", "status": "won" }
+        ]
+    },
+    {
+        "id": "banker_win_2026-10-25",
+        "raw_date": "2026-10-25",
+        "date_str": "Oct 25, 2026",
+        "title": "VIP Banker Ticket (Oct 25, 2026)",
+        "status": "won",
+        "is_today": false,
+        "combined_odds": 1.82,
+        "legs": [
+            { "home": "Real Sociedad de Fútbol", "away": "Levante UD", "pick": "Over 2.5 Goals", "odds": 1.35, "score": "2-1", "status": "won" },
+            { "home": "FC Internazionale Milano", "away": "ACF Fiorentina", "pick": "Over 2.5 Goals", "odds": 1.35, "score": "2-1", "status": "won" }
+        ]
+    },
+    {
+        "id": "banker_win_2026-10-21",
+        "raw_date": "2026-10-21",
+        "date_str": "Oct 21, 2026",
+        "title": "VIP Banker Ticket (Oct 21, 2026)",
+        "status": "won",
+        "is_today": false,
+        "combined_odds": 1.73,
+        "legs": [
+            { "home": "Atlético de San Luis", "away": "Querétaro", "pick": "Over 1.5 Goals", "odds": 1.20, "score": "2-1", "status": "won" },
+            { "home": "Vasco da Gama", "away": "Boca Juniors", "pick": "Boca Juniors Win or Draw (X2)", "odds": 1.44, "score": "1-3", "status": "won" }
+        ]
+    },
+    {
+        "id": "banker_win_2026-10-20",
+        "raw_date": "2026-10-20",
+        "date_str": "Oct 20, 2026",
+        "title": "VIP Banker Ticket (Oct 20, 2026)",
+        "status": "won",
+        "is_today": false,
+        "combined_odds": 2.15,
+        "legs": [
+            { "home": "VfB Stuttgart", "away": "Atlético Madrid", "pick": "Atlético Madrid Win or Draw (X2)", "odds": 1.36, "score": "1-1", "status": "won" },
+            { "home": "Paris Saint-Germain", "away": "Barcelona", "pick": "Paris Saint-Germain Win or Draw (1X)", "odds": 1.58, "score": "4-2", "status": "won" }
+        ]
+    },
+    {
+        "id": "banker_win_2026-10-19",
+        "raw_date": "2026-10-19",
+        "date_str": "Oct 19, 2026",
+        "title": "VIP Banker Ticket (Oct 19, 2026)",
+        "status": "won",
+        "is_today": false,
+        "combined_odds": 2.03,
+        "legs": [
+            { "home": "Tottenham Hotspur", "away": "Coventry City", "pick": "Tottenham Hotspur Win", "odds": 1.50, "score": "3-1", "status": "won" },
+            { "home": "Parma", "away": "Torino", "pick": "Parma or Torino (12)", "odds": 1.35, "score": "0-3", "status": "won" }
+        ]
+    },
+    {
+        "id": "banker_win_2026-10-18",
+        "raw_date": "2026-10-18",
+        "date_str": "Oct 18, 2026",
+        "title": "VIP Banker Ticket (Oct 18, 2026)",
+        "status": "won",
+        "is_today": false,
+        "combined_odds": 2.25,
+        "legs": [
+            { "home": "Bahia", "away": "Flamengo", "pick": "Both Teams to Score (NG)", "odds": 1.50, "score": "0-3", "status": "won" },
+            { "home": "Ottawa Rapid FC", "away": "Vancouver Rise FC", "pick": "Both Teams to Score (GG)", "odds": 1.50, "score": "5-2", "status": "won" }
+        ]
+    },
     {
         "id": "banker_win_2026-10-17",
         "raw_date": "2026-10-17",
@@ -2567,7 +3133,7 @@ const DEFAULT_FROZEN_BANKER_WINS = [
     }
 ];
 
-// Offline / Network Fallback: Use memory cache, localStorage, or frozen slips
+    // Offline / Network Fallback: Use memory cache, localStorage, or frozen slips
     if (!wins || wins.length === 0) {
         if (_dailyBankerWinsData && _dailyBankerWinsData.length > 0) {
             wins = _dailyBankerWinsData;
@@ -2588,12 +3154,174 @@ const DEFAULT_FROZEN_BANKER_WINS = [
     if (!wins || wins.length === 0) {
         wins = [...DEFAULT_FROZEN_BANKER_WINS];
         _dailyBankerWinsData = wins;
-    } else {
-        _dailyBankerWinsData = wins;
-        try {
-            localStorage.setItem('norra_daily_banker_wins_cache', JSON.stringify(wins));
-        } catch (e) {}
     }
+
+    // Live Client-Side Sync of Today's Generated Bankers:
+    // Ensure whatever banker tickets are generated throughout the day (precision_90, golden_double, safe_accumulator, goals_express)
+    // appear at the top of the banker list below the prediction cards AND immediately update when their legs conclude!
+    try {
+        const dates = getGMTPlus1DateStrings();
+        const todayKey = dates.today;
+        const normTeam = (s) => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        const allPool = [
+            ...(Array.isArray(todayPredictions) ? todayPredictions : []),
+            ...(Array.isArray(allPredictions) ? allPredictions : []),
+            ...(Array.isArray(pastPredictions) ? pastPredictions : []),
+            ...(Array.isArray(yesterdayPredictions) ? yesterdayPredictions : [])
+        ];
+
+        const evalClientLeg = (pickStr, hg, ag, homeTeam, awayTeam) => {
+            if (hg === null || hg === undefined || ag === null || ag === undefined) return null;
+            const hNum = parseInt(hg, 10);
+            const aNum = parseInt(ag, 10);
+            if (isNaN(hNum) || isNaN(aNum)) return null;
+            const p = String(pickStr || '').toLowerCase();
+            const tot = hNum + aNum;
+            const hLow = String(homeTeam || '').toLowerCase();
+            const aLow = String(awayTeam || '').toLowerCase();
+            if (p.includes('dnb') || p.includes('draw no bet')) {
+                if (hNum === aNum) return 'draw push';
+                if (p.includes('2 dnb') || (aLow && p.includes(aLow))) return aNum > hNum ? 'won' : 'lost';
+                return hNum > aNum ? 'won' : 'lost';
+            }
+            if (p.includes('x2') || (p.includes('win or draw') && !p.includes('1x') && aLow && p.includes(aLow))) return aNum >= hNum ? 'won' : 'lost';
+            if (p.includes('1x') || p.includes('win or draw')) return hNum >= aNum ? 'won' : 'lost';
+            if (p.includes('(12)') || /\b12\b/.test(p) || p.includes('either')) return hNum !== aNum ? 'won' : 'lost';
+            if (p.includes('over 1.5') || p.includes('o1.5')) return tot >= 2 ? 'won' : 'lost';
+            if (p.includes('over 2.5') || p.includes('o2.5')) return tot >= 3 ? 'won' : 'lost';
+            if (p.includes('under 3.5') || p.includes('u3.5')) return tot <= 3 ? 'won' : 'lost';
+            if (p.includes('under 4.5') || p.includes('u4.5')) return tot <= 4 ? 'won' : 'lost';
+            if (p.includes('under 2.5') || p.includes('u2.5')) return tot <= 2 ? 'won' : 'lost';
+            if (p.includes('+1.5')) {
+                if (aLow && p.includes(aLow)) return (aNum + 1.5) > hNum ? 'won' : 'lost';
+                return (hNum + 1.5) > aNum ? 'won' : 'lost';
+            }
+            if (p.includes('btts') || p.includes('both teams') || /\b(gg|ng)\b/.test(p)) {
+                if (/\b(no|ng)\b/.test(p)) return (hNum === 0 || aNum === 0) ? 'won' : 'lost';
+                return (hNum > 0 && aNum > 0) ? 'won' : 'lost';
+            }
+            if (aLow && p.includes(aLow)) return aNum > hNum ? 'won' : 'lost';
+            if (hLow && p.includes(hLow)) return hNum > aNum ? 'won' : 'lost';
+            return null;
+        };
+
+        const resolveLegLive = (leg) => {
+            const lHome = normTeam(leg.home);
+            const lAway = normTeam(leg.away);
+            const matched = allPool.find(p => {
+                if (leg.fixture_id && p.fixture_id && String(p.fixture_id) === String(leg.fixture_id)) return true;
+                const pH = normTeam(p.home);
+                const pA = normTeam(p.away);
+                return Boolean(lHome && lAway && (pH.includes(lHome) || lHome.includes(pH)) && (pA.includes(lAway) || lAway.includes(pA)));
+            });
+            let st = String((matched && matched.status && matched.status !== 'pending' ? matched.status : leg.status) || 'pending').toLowerCase();
+            const hScore = (matched && (matched.actual_home_goals ?? matched.home_score) !== undefined && (matched.actual_home_goals ?? matched.home_score) !== null)
+                ? (matched.actual_home_goals ?? matched.home_score)
+                : (leg.actual_home_goals ?? leg.home_score ?? null);
+            const aScore = (matched && (matched.actual_away_goals ?? matched.away_score) !== undefined && (matched.actual_away_goals ?? matched.away_score) !== null)
+                ? (matched.actual_away_goals ?? matched.away_score)
+                : (leg.actual_away_goals ?? leg.away_score ?? null);
+            const scoreStr = (hScore !== null && aScore !== null) ? `${hScore}-${aScore}` : (leg.score || (matched && matched.score) || '');
+            const liveSt = String((matched && matched.live_status) || leg.live_status || '').toLowerCase();
+            const clk = (matched && matched.display_clock) || leg.display_clock || '';
+            const pickText = leg.pick || leg.main || (matched && matched.main) || '';
+
+            const isFinished = (st === 'won' || st === 'lost' || st === 'draw push' || liveSt === 'finished' || liveSt === 'fulltime' || Boolean(matched && matched.actual_home_goals !== null && matched.actual_home_goals !== undefined));
+            if (isFinished && scoreStr && scoreStr.includes('-')) {
+                const [sh, sa] = scoreStr.split('-');
+                const graded = evalClientLeg(pickText, sh, sa, leg.home, leg.away);
+                if (graded) st = graded;
+            }
+            return {
+                ...leg,
+                pick: pickText,
+                odds: parseFloat(leg.odds) || 1.35,
+                score: scoreStr,
+                status: st,
+                live_status: liveSt,
+                display_clock: clk
+            };
+        };
+
+        const catDefs = [
+            { key: 'precision_90', title: "Today's 90% Precision Lock Ticket", badge: '🎯 90% Lock' },
+            { key: 'golden_double', title: "Today's VIP Golden Double Ticket", badge: '⭐ Golden Double' },
+            { key: 'safe_accumulator', title: "Today's Value Safe Accumulator Ticket", badge: '🚀 Safe Acca' },
+            { key: 'goals_express', title: "Today's Goals & BTTS Express Ticket", badge: '🔥 Goals Express' }
+        ];
+
+        const liveTodaySlips = [];
+        if (window._multiCategorySlips && typeof window._multiCategorySlips === 'object') {
+            catDefs.forEach(cd => {
+                const sObj = window._multiCategorySlips[cd.key];
+                if (!sObj || !Array.isArray(sObj.legs) || sObj.legs.length === 0) return;
+                const syncedLegs = sObj.legs.map(resolveLegLive);
+                const allWon = syncedLegs.every(l => l.status === 'won' || l.status === 'draw push');
+                const anyLost = syncedLegs.some(l => l.status === 'lost');
+                const anyPending = syncedLegs.some(l => !['won', 'lost', 'draw push'].includes(l.status));
+                const anyLive = syncedLegs.some(l => l.live_status === 'live' || l.live_status === 'halftime');
+                const anyResolved = syncedLegs.some(l => ['won', 'lost', 'draw push'].includes(l.status));
+                const ticketStatus = (allWon && !anyPending && !anyLost) ? 'won' : ((anyLost && !anyPending) ? 'lost' : (anyLive ? 'live' : (anyResolved ? 'in_progress' : 'pending')));
+                liveTodaySlips.push({
+                    id: `banker_today_${todayKey}_${cd.key}`,
+                    category: cd.key,
+                    badge: sObj.badge || cd.badge,
+                    raw_date: todayKey,
+                    date_str: 'Today',
+                    title: sObj.title ? (String(sObj.title).startsWith('Today') ? sObj.title : `Today's ${sObj.title}`) : cd.title,
+                    status: ticketStatus,
+                    is_today: true,
+                    combined_odds: parseFloat(sObj.combined_odds) || 2.0,
+                    legs: syncedLegs
+                });
+            });
+        } else if (Array.isArray(window._currentBankerTicket) && window._currentBankerTicket.length >= 2) {
+            const syncedLegs = window._currentBankerTicket.map(resolveLegLive);
+            const allWon = syncedLegs.every(l => l.status === 'won' || l.status === 'draw push');
+            const anyLost = syncedLegs.some(l => l.status === 'lost');
+            const anyPending = syncedLegs.some(l => !['won', 'lost', 'draw push'].includes(l.status));
+            const ticketStatus = (allWon && !anyPending && !anyLost) ? 'won' : ((anyLost && !anyPending) ? 'lost' : 'pending');
+            let combO = 1.0;
+            syncedLegs.forEach(l => { combO *= (parseFloat(l.odds) || 1.35); });
+            liveTodaySlips.push({
+                id: `banker_today_${todayKey}_active`,
+                category: window._currentBankerCategory || 'golden_double',
+                badge: '⭐ Today\'s Banker',
+                raw_date: todayKey,
+                date_str: 'Today',
+                title: "Today's Generated VIP Banker Ticket",
+                status: ticketStatus,
+                is_today: true,
+                combined_odds: +combO.toFixed(2),
+                legs: syncedLegs
+            });
+        }
+
+        if (liveTodaySlips.length > 0) {
+            const historicalOnly = wins.filter(w => !w.is_today && w.raw_date !== todayKey && !String(w.id || '').startsWith(`banker_today_${todayKey}`));
+            wins = [...liveTodaySlips, ...historicalOnly];
+        } else {
+            // Even if _multiCategorySlips wasn't hydrated yet, live-resolve any today entries returned by API
+            wins = wins.map(w => {
+                if (!w.is_today && w.raw_date !== todayKey) return w;
+                const syncedLegs = (w.legs || []).map(resolveLegLive);
+                const allWon = syncedLegs.length > 0 && syncedLegs.every(l => l.status === 'won' || l.status === 'draw push');
+                const anyLost = syncedLegs.some(l => l.status === 'lost');
+                const anyPending = syncedLegs.some(l => !['won', 'lost', 'draw push'].includes(l.status));
+                const anyLive = syncedLegs.some(l => l.live_status === 'live' || l.live_status === 'halftime');
+                const anyResolved = syncedLegs.some(l => ['won', 'lost', 'draw push'].includes(l.status));
+                const ticketStatus = (allWon && !anyPending && !anyLost) ? 'won' : ((anyLost && !anyPending) ? 'lost' : (anyLive ? 'live' : (anyResolved ? 'in_progress' : (w.status || 'pending'))));
+                return { ...w, status: ticketStatus, legs: syncedLegs };
+            });
+        }
+    } catch (syncErr) {
+        console.warn('Live today banker sync note:', syncErr);
+    }
+
+    _dailyBankerWinsData = wins;
+    try {
+        localStorage.setItem('norra_daily_banker_wins_cache', JSON.stringify(wins));
+    } catch (e) {}
 
     if (section) section.style.display = 'block';
     const content = document.getElementById('daily-banker-wins-collapsible');
@@ -2603,16 +3331,34 @@ const DEFAULT_FROZEN_BANKER_WINS = [
         if (content.style.display !== 'block') {
             content.style.display = 'none';
             if (section) section.classList.add('collapsed');
-            if (arrow) arrow.textContent = '▼';
+            if (arrow) arrow.textContent = '▼ View Slips';
+        } else {
+            if (arrow) arrow.textContent = '▲ Hide Slips';
         }
     }
 
-    // Sort chronologically reverse: today's banker first if won, then newest to oldest
-    wins.sort((a, b) => {
-        if (a.is_today && !b.is_today) return -1;
-        if (!a.is_today && b.is_today) return 1;
-        return String(b.raw_date || '').localeCompare(String(a.raw_date || ''));
+    // Sanitize Banker Wins list: strictly concluded verified WON tickets, max 1 Engine's Choice per calendar day (zero upcoming/pending clutter)
+    const seenDatesClean = new Set();
+    wins = (wins || []).filter(w => {
+        if (!w || typeof w !== 'object') return false;
+        const st = String(w.status || '').toLowerCase();
+        if (st !== 'won') return false;
+        const legs = Array.isArray(w.legs) ? w.legs : [];
+        if (legs.length === 0) return false;
+        if (legs.some(l => !['won', 'draw push'].includes(String(l.status || 'won').toLowerCase()))) return false;
+        const rd = String(w.raw_date || '').slice(0, 10);
+        if (!rd || seenDatesClean.has(rd)) return false;
+        seenDatesClean.add(rd);
+        return true;
     });
+
+    // Sort chronologically reverse: newest concluded winning day first
+    wins.sort((a, b) => String(b.raw_date || '').localeCompare(String(a.raw_date || '')));
+
+    // Load clean Matchday Squad & Injury Briefs section asynchronously
+    if (typeof loadMatchdayNewsBriefs === 'function') {
+        loadMatchdayNewsBriefs();
+    }
 
     const totalWins = wins.length;
     const totalPages = Math.ceil(totalWins / _bankerWinsPerPage) || 1;
@@ -2621,7 +3367,25 @@ const DEFAULT_FROZEN_BANKER_WINS = [
 
     const streakBadge = document.getElementById('banker-wins-streak-badge');
     if (streakBadge) {
-        streakBadge.innerHTML = `🏆 ${totalWins} Verified Banker Slips Won`;
+        let consecutiveStreak = 0;
+        const settledWins = wins.filter(w => ['won', 'lost'].includes(String(w.status || 'won').toLowerCase()));
+        for (const w of settledWins) {
+            if ((w.status || 'won').toLowerCase() === 'won') {
+                consecutiveStreak++;
+            } else {
+                break;
+            }
+        }
+        const todaySlips = wins.filter(w => w.is_today);
+        const todayWonSlips = todaySlips.filter(w => w.status === 'won').length;
+        const todaySummaryText = todaySlips.length > 0
+            ? ` &bull; Today: ${todayWonSlips}/${todaySlips.length}`
+            : '';
+        const activeStreak = window._winStreakStats?.current_streak || consecutiveStreak || settledWins.length;
+        const streakPct = window._winStreakStats?.last_7?.win_rate !== undefined 
+            ? Math.round(window._winStreakStats.last_7.win_rate) 
+            : 100;
+        streakBadge.innerHTML = `⚡ ${streakPct}% Hits &bull; 🔥 ${activeStreak}-Day Streak${todaySummaryText}`;
     }
 
     const startIdx = (_bankerWinsPage - 1) * _bankerWinsPerPage;
@@ -2629,8 +3393,24 @@ const DEFAULT_FROZEN_BANKER_WINS = [
 
     const htmlCards = pageWins.map(win => {
         const isToday = Boolean(win.is_today);
+        const ticketSt = String(win.status || 'won').toLowerCase();
         const cardClass = isToday ? 'banker-win-card banker-win-card-today' : 'banker-win-card';
         const combOdds = parseFloat(win.combined_odds) || 2.0;
+        const totalLegs = (win.legs || []).length;
+        const wonLegs = (win.legs || []).filter(l => ['won', 'draw push'].includes(String(l.status || 'won').toLowerCase())).length;
+
+        let ticketStatusBadgeHtml = '<span class="past-status-badge status-won banker-win-badge">✓ WON</span>';
+        let todayPillHtml = isToday ? '<span class="banker-win-today-pill"><i class="ph ph-flame norra-ph" aria-hidden="true"></i> Today\'s Banker Won!</span>' : '';
+        if (ticketSt === 'lost') {
+            ticketStatusBadgeHtml = '<span class="past-status-badge status-lost banker-win-badge">✕ LOST</span>';
+            todayPillHtml = isToday ? `<span class="banker-win-today-pill norra-pill-red"><i class="ph ph-chart-bar norra-ph" aria-hidden="true"></i> Concluded (${wonLegs}/${totalLegs} Hit)</span>` : '';
+        } else if (ticketSt === 'live') {
+            ticketStatusBadgeHtml = '<span class="past-status-badge banker-win-badge norra-pill-sky"><i class="ph ph-lightning norra-ph" aria-hidden="true"></i> LIVE IN-PLAY</span>';
+            todayPillHtml = isToday ? `<span class="banker-win-today-pill norra-pill-sky"><i class="ph ph-broadcast norra-ph" aria-hidden="true"></i> Live Banker (${wonLegs}/${totalLegs} Hit)</span>` : '';
+        } else if (ticketSt === 'in_progress' || ticketSt === 'pending') {
+            ticketStatusBadgeHtml = `<span class="past-status-badge status-pending banker-win-badge">⏳ ${wonLegs > 0 ? `${wonLegs}/${totalLegs} HIT` : 'ACTIVE'}</span>`;
+            todayPillHtml = isToday ? `<span class="banker-win-today-pill norra-pill-amber">${win.badge || '<i class="ph ph-ticket norra-ph" aria-hidden="true"></i> Today\'s Generated Banker'}</span>` : '';
+        }
 
         const legsHtml = (win.legs || []).map(leg => {
             const h = _escapeBankerHtml(leg.home || '');
@@ -2639,6 +3419,24 @@ const DEFAULT_FROZEN_BANKER_WINS = [
             const compactPick = getCompactVerdictCode(leg.pick, leg.home, leg.away);
             const o = parseFloat(leg.odds) || 1.35;
             const sc = leg.score ? _escapeBankerHtml(leg.score) : '';
+            const legSt = String(leg.status || 'won').toLowerCase();
+            const liveSt = String(leg.live_status || '').toLowerCase();
+
+            let scoreBoxHtml = `<span class="score-label-mini ft">FT</span> <span class="score-ft-val">${sc || 'Concluded'}</span>`;
+            let legBadgeHtml = `<span class="past-status-badge status-won banker-win-leg-status">✓ Won</span>`;
+            if (legSt === 'lost') {
+                legBadgeHtml = `<span class="past-status-badge status-lost banker-win-leg-status">✕ Lost</span>`;
+            } else if (legSt === 'draw push') {
+                legBadgeHtml = `<span class="past-status-badge status-void banker-win-leg-status">➖ Push</span>`;
+            } else if (legSt !== 'won') {
+                if (liveSt === 'live' || liveSt === 'halftime') {
+                    scoreBoxHtml = `<span class="score-label-mini live-stage">${_escapeBankerHtml(leg.display_clock || 'LIVE')}</span> <span class="score-live-val">${sc || '0-0'}</span>`;
+                    legBadgeHtml = `<span class="past-status-badge banker-win-leg-status norra-pill-sky"><i class="ph ph-lightning norra-ph" aria-hidden="true"></i> In-Play</span>`;
+                } else {
+                    scoreBoxHtml = `<span class="score-label-mini">KO</span> <span class="score-ft-val">${sc || 'Upcoming'}</span>`;
+                    legBadgeHtml = `<span class="past-status-badge status-pending banker-win-leg-status">⏳ Pending</span>`;
+                }
+            }
 
             return `
                 <div class="banker-win-leg">
@@ -2647,12 +3445,12 @@ const DEFAULT_FROZEN_BANKER_WINS = [
                     </div>
                     <div class="banker-win-leg-info-row">
                         <div class="banker-win-leg-score">
-                            <span class="score-label-mini ft">FT</span> <span class="score-ft-val">${sc || 'Concluded'}</span>
+                            ${scoreBoxHtml}
                         </div>
                         <div class="banker-win-leg-meta">
                             <span class="compact-verdict-pill banker-win-leg-pick" title="${p}"><span class="verdict-value">${compactPick}</span></span>
                             <span class="compact-odds-pill banker-win-leg-odds">@${o.toFixed(2)}</span>
-                            <span class="past-status-badge status-won banker-win-leg-status">✓ Won</span>
+                            ${legBadgeHtml}
                         </div>
                     </div>
                 </div>
@@ -2663,12 +3461,12 @@ const DEFAULT_FROZEN_BANKER_WINS = [
             <div class="${cardClass}" id="${win.id}">
                 <div class="banker-win-card-header">
                     <div class="banker-win-card-title-wrap">
-                        ${isToday ? '<span class="banker-win-today-pill">🔥 Today\'s Banker Won!</span>' : ''}
+                        ${todayPillHtml}
                         <h4 class="banker-win-card-title">${_escapeBankerHtml(win.title || 'VIP Banker Ticket')}</h4>
                         <span class="banker-win-card-date">${_escapeBankerHtml(win.date_str || win.raw_date || '')}</span>
                     </div>
                     <div class="banker-win-card-badges">
-                        <span class="past-status-badge status-won banker-win-badge">✓ WON</span>
+                        ${ticketStatusBadgeHtml}
                         <span class="compact-odds-pill banker-odds-badge">@${combOdds.toFixed(2)}</span>
                     </div>
                 </div>
@@ -2676,8 +3474,8 @@ const DEFAULT_FROZEN_BANKER_WINS = [
                     ${legsHtml}
                 </div>
                 <div class="banker-win-card-footer">
-                    <span class="banker-win-verified-tag">🛡️ Verified Beacon Algorithmic Result</span>
-                    <span class="banker-win-legs-count">${(win.legs || []).length}/${(win.legs || []).length} Hits</span>
+                    <span class="banker-win-verified-tag"><i class="ph ph-shield-check norra-ph" aria-hidden="true"></i> Verified Beacon Algorithmic Ticket</span>
+                    <span class="banker-win-legs-count">${wonLegs}/${totalLegs} Hits</span>
                 </div>
             </div>
         `;
@@ -2707,6 +3505,83 @@ const DEFAULT_FROZEN_BANKER_WINS = [
     }
 }
 window.renderDailyBankerWins = renderDailyBankerWins;
+
+let _matchdayNewsLoaded = false;
+function toggleMatchdayNewsBriefs(event) {
+    if (event) event.stopPropagation();
+    const sec = document.getElementById('matchday-news-section');
+    const content = document.getElementById('matchday-news-collapsible');
+    const arrow = document.getElementById('matchday-news-toggle-arrow');
+    if (!sec || !content) return;
+    const isCollapsed = sec.classList.contains('collapsed');
+    if (isCollapsed) {
+        sec.classList.remove('collapsed');
+        content.style.display = 'block';
+        if (arrow) arrow.textContent = '▲ Hide Briefs';
+    } else {
+        sec.classList.add('collapsed');
+        content.style.display = 'none';
+        if (arrow) arrow.textContent = '▼ View Briefs';
+    }
+}
+
+async function loadMatchdayNewsBriefs(force = false) {
+    if (_matchdayNewsLoaded && !force) return;
+    const sec = document.getElementById('matchday-news-section');
+    const container = document.getElementById('matchday-news-container');
+    const badge = document.getElementById('matchday-news-count-badge');
+    if (!sec || !container) return;
+    _matchdayNewsLoaded = true;
+    try {
+        const url = (typeof BACKEND_URL !== 'undefined' && BACKEND_URL)
+            ? `${BACKEND_URL}/api/matchday-news?_t=${Date.now()}`
+            : `/api/matchday-news?_t=${Date.now()}`;
+        const resp = await fetch(url, { cache: 'no-store' });
+        if (!resp.ok) { sec.style.display = 'none'; return; }
+        const data = await resp.json();
+        const briefs = Array.isArray(data?.briefs) ? data.briefs : [];
+        if (briefs.length === 0) {
+            sec.style.display = 'none';
+            return;
+        }
+        sec.style.display = 'block';
+        if (badge) badge.textContent = `📡 ${briefs.length} Verified Brief${briefs.length > 1 ? 's' : ''}`;
+        const tagMeta = {
+            INJURY_CRISIS: { icon: '🚨', label: 'Injury Blow', cls: 'norra-pill norra-pill-compact norra-pill-red' },
+            CRISIS_MOOD:   { icon: '⚠️', label: 'Club Alert',  cls: 'norra-pill norra-pill-compact norra-pill-amber' },
+            SUSPENSION:    { icon: '🟥', label: 'Suspension',  cls: 'norra-pill norra-pill-compact norra-pill-red' },
+            INJURY:        { icon: '🩹', label: 'Squad Note',  cls: 'norra-pill norra-pill-compact norra-pill-amber' },
+            ROTATION:      { icon: '🔄', label: 'Rotation',    cls: 'norra-pill norra-pill-compact norra-pill-sky' },
+            POSITIVE:      { icon: '✅', label: 'Key Return',  cls: 'norra-pill norra-pill-compact norra-pill-emerald' }
+        };
+        container.innerHTML = briefs.map(b => {
+            const tm = tagMeta[b.tag] || tagMeta.INJURY;
+            const teamEsc = _escapeBankerHtml(b.team || '');
+            const matchEsc = _escapeBankerHtml(b.match || '');
+            const lgEsc = _escapeBankerHtml(b.league || '');
+            const headEsc = _escapeBankerHtml(b.headline || '');
+            const srcEsc = _escapeBankerHtml(b.source || 'News');
+            const pubEsc = _escapeBankerHtml(b.published || '');
+            return `
+                <div class="matchday-brief-card">
+                    <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
+                        <span class="matchday-brief-team">${teamEsc}</span>
+                        <span class="${tm.cls}" style="border-radius: 999px;">${tm.icon} ${tm.label}</span>
+                    </div>
+                    <div class="matchday-brief-headline">${headEsc}</div>
+                    <div class="matchday-brief-meta">
+                        <span><i class="ph ph-soccer-ball norra-ph" aria-hidden="true"></i> ${matchEsc}${lgEsc ? ` · ${lgEsc}` : ''}</span>
+                        <span>${srcEsc}${pubEsc ? ` · ${pubEsc}` : ''}</span>
+                    </div>
+                </div>
+            `;
+        }).join('');
+    } catch (_) {
+        sec.style.display = 'none';
+    }
+}
+window.toggleMatchdayNewsBriefs = toggleMatchdayNewsBriefs;
+window.loadMatchdayNewsBriefs = loadMatchdayNewsBriefs;
 
 function resolveAccurateMarketOdds(p, outcomeText, fallbackConf) {
     const str = (outcomeText || '').toLowerCase().trim();
@@ -2874,7 +3749,16 @@ function getCompactVerdictCode(outcome, homeTeam, awayTeam) {
     if (sLow.includes('+1.5')) return determineSide() === '1' ? 'H+1.5' : 'A+1.5';
     if (sLow.includes('-1.5')) return determineSide() === '1' ? 'H-1.5' : 'A-1.5';
 
-    // 5. Goals Over / Under (Ov / Un)
+    // 5a. First Half / HT Goals (must come before full-match Ov/Un so FH markets render correctly)
+    if (sLow.includes('first half') || sLow.includes('1st half') ||
+        sLow.includes('fh ') || sLow.includes('ht ') ||
+        sLow.includes('half-time') || sLow.includes('halftime') || sLow.includes('half time')) {
+        if (sLow.includes('over 0.5') || sLow.includes('o0.5') || sLow.includes('ov0.5')) return 'FH0.5';
+        if (sLow.includes('over 1.5') || sLow.includes('o1.5') || sLow.includes('ov1.5')) return 'FH1.5';
+        if (sLow.includes('under 0.5') || sLow.includes('u0.5') || sLow.includes('un0.5')) return 'FH Un0.5';
+        if (sLow.includes('under 1.5') || sLow.includes('u1.5') || sLow.includes('un1.5')) return 'FH Un1.5';
+                          }
+    // 5b. Goals Over / Under (Ov / Un)
     if (sLow.includes('over 0.5') || sLow.includes('o0.5') || sLow.includes('ov0.5')) return 'Ov0.5';
     if (sLow.includes('over 1.5') || sLow.includes('o1.5') || sLow.includes('ov1.5')) return 'Ov1.5';
     if (sLow.includes('over 2.5') || sLow.includes('o2.5') || sLow.includes('ov2.5')) return 'Ov2.5';
@@ -2933,10 +3817,10 @@ function renderCardElement(p, index) {
     let badgeHtml = '';
     if (confValue >= 80) {
         highlightClass = 'safest-pick-card';
-        badgeHtml = '<span class="safest-pick-badge">⭐ Safe</span>';
+        badgeHtml = '<span class="safest-pick-badge"><i class="ph ph-star norra-ph" aria-hidden="true"></i> Safe</span>';
     } else if (confValue >= 70) {
         highlightClass = 'high-conf-card';
-        badgeHtml = '<span class="high-conf-badge">🔥 Top</span>';
+        badgeHtml = '<span class="high-conf-badge"><i class="ph ph-flame norra-ph" aria-hidden="true"></i> Top</span>';
     }
 
     card.className = `prediction-card compact-card ${highlightClass}`;
@@ -3056,6 +3940,7 @@ function renderCardElement(p, index) {
     const dateTagClass = dateInfo.isFuture ? 'compact-time-tag match-future-date-pill' : 'compact-time-tag';
 
     // Strict Single Analytical Badge Hierarchy (Exactly ONE label chosen by significance)
+    // 0. Squad Health / Crisis Guard Alert (when missing stars or crisis/slump detected)
     // 1. Steam Move / Sharp Money (Cyan)
     // 2. Verified Shin +EV Edge (Emerald)
     // 3. Top Pick (>70%) / Safe Pick (>80%) (Amber/Indigo)
@@ -3063,9 +3948,33 @@ function renderCardElement(p, index) {
     const hasSteam = (p.is_steam || p.sharp_action === 'STEAM_MOVE' || (p.odds_movement && p.odds_movement <= -4.0));
     const hasSharp = (p.sharp_action === 'SHARP_INFLOW');
     const hasEV = (p.has_ev_edge || (p.ev_margin && p.ev_margin > 0));
+    const _shObj = (p.v4_omniscience && p.v4_omniscience.squad_health) ? p.v4_omniscience.squad_health : null;
+    const _shHome = (_shObj && _shObj.home) ? _shObj.home : {};
+    const _shAway = (_shObj && _shObj.away) ? _shObj.away : {};
+    const hasSquadAlert = Boolean(
+        _shHome.crisis_flag || _shAway.crisis_flag ||
+        (_shHome.injury_penalty && _shHome.injury_penalty >= 4.5) ||
+        (_shAway.injury_penalty && _shAway.injury_penalty >= 4.5) ||
+        (p.v4_omniscience && p.v4_omniscience.injuries && String(p.v4_omniscience.injuries).includes('(Crisis)'))
+    );
+    const squadAlertNote = (_shObj && _shObj.summary_note)
+        ? String(_shObj.summary_note)
+        : ((p.v4_omniscience && p.v4_omniscience.lineup_shock) ? String(p.v4_omniscience.lineup_shock) : 'Squad injury/crisis guard active');
+
+    const _sniperAudit = (p.v4_omniscience && p.v4_omniscience.sniper_audit) ? p.v4_omniscience.sniper_audit : null;
+    const _sniperScore = Number(p.sniper_score || (_sniperAudit && _sniperAudit.score) || 0);
+    const _sniperPillars = Number(p.sniper_pillars || (_sniperAudit && _sniperAudit.pillars_passed) || 0);
+    const _sniperGrade = String(p.sniper_grade || (_sniperAudit && _sniperAudit.grade) || '');
+    const _sniperTitle = _sniperAudit && _sniperAudit.pillars
+        ? `Sniper Audit ${_sniperScore}/100 (${_sniperPillars}/5 Pillars): Odds ${_sniperAudit.pillars.real_odds ? '✓' : '✗'} · Telemetry ${_sniperAudit.pillars.deep_telemetry ? '✓' : '✗'} · 3-Engine Consensus ${_sniperAudit.pillars.three_engine_consensus ? '✓' : '✗'} · Squad Clean ${_sniperAudit.pillars.squad_clean ? '✓' : '✗'} · Discipline ${_sniperAudit.pillars.competition_discipline ? '✓' : '✗'}`
+        : `Sniper Audit ${_sniperScore}/100 · ${_sniperPillars}/5 Pillars Verified`;
 
     if (isAwaitingData) {
-        singleAnalyticalBadgeHtml = `<span class="status-pending-badge" style="background: rgba(245, 158, 11, 0.12); color: #f59e0b; border: 1px solid rgba(245, 158, 11, 0.35); font-size: 0.60rem;">🔍 Gathering Data</span>`;
+        singleAnalyticalBadgeHtml = `<span class="status-pending-badge norra-pill norra-pill-compact norra-pill-amber"><i class="ph ph-magnifying-glass norra-ph" aria-hidden="true"></i> Gathering Data</span>`;
+    } else if (hasSquadAlert) {
+        singleAnalyticalBadgeHtml = `<span class="squad-alert-badge norra-pill norra-pill-compact norra-pill-red" title="${squadAlertNote.replace(/"/g, '&quot;')}">⚠️ Squad Guard</span>`;
+    } else if (_sniperScore >= 85 && _sniperPillars >= 4) {
+        singleAnalyticalBadgeHtml = `<span class="sniper-audit-badge norra-pill norra-pill-compact norra-pill-emerald" title="${_sniperTitle.replace(/"/g, '&quot;')}">🎯 Sniper ${_sniperScore} · ${_sniperPillars}/5</span>`;
     } else if (hasSteam) {
         const movePct = p.odds_movement ? ` ${Math.abs(p.odds_movement).toFixed(1)}%` : '';
         singleAnalyticalBadgeHtml = `<span class="sharp-money-badge" title="Sharp Money Steam Movement: Odds dropped${movePct}">📉 Steam${movePct}</span>`;
@@ -3084,9 +3993,9 @@ function renderCardElement(p, index) {
     let liveBadgeHtml = '';
     if (p.status === 'pending') {
         if (p.live_status === 'live') {
-            liveBadgeHtml = `<span class="live-badge live-badge-live" style="font-size:0.56rem; padding:1.5px 5px;"><span class="live-pulsing-dot" style="width: 4px; height: 4px; background: #ef4444; box-shadow: 0 0 6px #ef4444;"></span> LIVE ${p.display_clock || ''}</span>`;
+            liveBadgeHtml = `<span class="live-badge live-badge-live"><span class="live-pulsing-dot"></span> LIVE ${p.display_clock || ''}</span>`;
         } else if (p.live_status === 'halftime') {
-            liveBadgeHtml = `<span class="live-badge live-badge-ht" style="font-size:0.56rem; padding:1.5px 5px;"><span class="live-pulsing-dot" style="width: 4px; height: 4px; background: #f59e0b; box-shadow: 0 0 6px #f59e0b;"></span> HT</span>`;
+            liveBadgeHtml = `<span class="live-badge live-badge-ht"><span class="live-pulsing-dot"></span> HT</span>`;
         } else if (p.live_status === 'finished') {
             statusBadgeHtml = `<span class="past-status-badge status-pending" style="font-size:0.56rem; padding:1.5px 5px;">⏱️ FT (Grading)</span>`;
         } else {
@@ -3171,6 +4080,27 @@ function renderCardElement(p, index) {
                 </div>
             </div>
 
+            ${(() => {
+                const hpOpts = Array.isArray(p.high_prob_options) ? p.high_prob_options : ((p.v4_omniscience && Array.isArray(p.v4_omniscience.high_prob_options)) ? p.v4_omniscience.high_prob_options : []);
+                if (!hpOpts.length) return '';
+                const chipsHtml = hpOpts.slice(0, 4).map(opt => {
+                    const mName = String(opt.market || '');
+                    const mCode = String(opt.code || getCompactVerdictCode(mName, p.home, p.away));
+                    const mOdds = parseFloat(opt.odds) || 1.20;
+                    const mProb = parseFloat(opt.win_prob) || 85;
+                    const isLock = opt.tier === '90%_lock' || mProb >= 88.0;
+                    return `<button type="button" class="market-pill" data-fixture-id="${p.fixture_id}" data-outcome="${mName.replace(/"/g, '&quot;')}" onclick="toggleBetSlipSelection(${p.fixture_id}, '${p.home.replace(/'/g, "\\'")}', '${p.away.replace(/'/g, "\\'")}', '${mName.replace(/'/g, "\\'")}', ${Math.round(mProb)}, ${mOdds}, event)" title="Click to add ${mName} (${mProb.toFixed(1)}% calibrated win probability)" style="font-size: 0.70rem; padding: 5px 8px; border-radius: 6px; border: 1px solid ${isLock ? 'rgba(16,185,129,0.4)' : 'rgba(56,189,248,0.28)'}; background: ${isLock ? 'rgba(16,185,129,0.10)' : 'rgba(56,189,248,0.08)'}; color: inherit; cursor: pointer; display: inline-flex; align-items: center; gap: 5px;">
+                        <span>${isLock ? '<i class="ph ph-target norra-ph" aria-hidden="true"></i>' : '<i class="ph ph-shield-check norra-ph" aria-hidden="true"></i>'} <strong>${mCode}</strong></span>
+                        <span style="opacity:0.85;">${Math.round(mProb)}%</span>
+                        <span style="color: var(--accent); font-weight: 700;">${formatOdds(mOdds, true)}</span>
+                    </button>`;
+                }).join('');
+                return `<div class="high-prob-options-strip" style="margin: 0.5rem 0;">
+                    <div style="font-size: 0.66rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); margin-bottom: 5px;"><i class="ph ph-target norra-ph" aria-hidden="true"></i> Highest Probable Win Options (Tap to Add)</div>
+                    <div style="display: flex; flex-wrap: wrap; gap: 6px;">${chipsHtml}</div>
+                </div>`;
+            })()}
+
             <!-- Secondary Markets Grid -->
             <div class="secondary-markets" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; margin: 0.6rem 0;">
                 <div class="market-pill" ${ouOption ? `data-fixture-id="${p.fixture_id}" data-outcome="${ouOption.replace(/"/g, '&quot;')}" onclick="toggleBetSlipSelection(${p.fixture_id}, '${p.home.replace(/'/g, "\\'")}', '${p.away.replace(/'/g, "\\'")}', '${ouOption.replace(/'/g, "\\'")}', 78, ${ouOdds || 1.30}, event)" title="Click to select ${ouOption}"` : ''} style="font-size: 0.72rem; padding: 6px 9px; border-radius: 6px; display: flex; justify-content: space-between; align-items: center; cursor: pointer;">
@@ -3193,35 +4123,45 @@ function renderCardElement(p, index) {
 
             ${(p.opening_odds && p.odds && Math.abs(p.opening_odds - p.odds) >= 0.02) ? `
             <div class="sharp-movement-indicator">
-                <span>📉 <strong>Market Movement:</strong> Opened ${formatOdds(p.opening_odds, true)} ➔ Live ${formatOdds(p.odds, true)} <span style="color: ${(p.odds_movement || 0) < 0 ? '#f87171' : '#10b981'}; font-weight:700;">(${p.odds_movement > 0 ? '+' : ''}${(p.odds_movement || 0).toFixed(1)}%)</span></span>
-                ${(p.is_steam || p.sharp_action === 'STEAM_MOVE') ? '<span class="steam-alert-tag">⚡ Heavy Steam Move</span>' : ''}
+                <span><i class="ph ph-trend-down norra-ph" aria-hidden="true"></i> <strong>Market Movement:</strong> Opened ${formatOdds(p.opening_odds, true)} ➔ Live ${formatOdds(p.odds, true)} <span class="${(p.odds_movement || 0) < 0 ? 'odds-move-down' : 'odds-move-up'}">(${p.odds_movement > 0 ? '+' : ''}${(p.odds_movement || 0).toFixed(1)}%)</span></span>
+                ${(p.is_steam || p.sharp_action === 'STEAM_MOVE') ? '<span class="steam-alert-tag"><i class="ph ph-lightning norra-ph" aria-hidden="true"></i> Heavy Steam Move</span>' : ''}
             </div>
             ` : ''}
 
             ${p.league_avg_goals ? `
             <div class="avg-goals-badge" style="margin-bottom: 0.6rem; font-size: 0.75rem;">
-                📊 League Avg: <strong>${p.league_avg_goals} goals/game</strong> | Suggested Stake: <strong>${stakeAdvice}</strong>${p.fair_odds ? ` | Fair Price: <strong>${formatOdds(p.fair_odds, true)}</strong>` : ''}
+                <i class="ph ph-chart-bar norra-ph" aria-hidden="true"></i> League Avg: <strong>${p.league_avg_goals} goals/game</strong> | Suggested Stake: <strong>${stakeAdvice}</strong>${p.fair_odds ? ` | Fair Price: <strong>${formatOdds(p.fair_odds, true)}</strong>` : ''}
             </div>
             ` : ''}
 
-            ${(p.v4_omniscience && (p.v4_omniscience.venue || p.v4_omniscience.lineup_shock || p.v4_omniscience.referee || p.v4_omniscience.ev_edge)) ? `
+            ${(p.v4_omniscience && (_sniperScore > 0 || p.v4_omniscience.venue || p.v4_omniscience.lineup_shock || p.v4_omniscience.referee || p.v4_omniscience.ev_edge || (p.v4_omniscience.injuries && p.v4_omniscience.injuries !== 'H:0 A:0' && p.v4_omniscience.injuries !== 'N/A'))) ? `
             <div class="omniscience-telemetry-box" style="display: flex; flex-wrap: wrap; gap: 6px; margin: 0.5rem 0; font-size: 0.70rem;">
-                ${p.v4_omniscience.venue ? `<span style="background: rgba(56, 189, 248, 0.12); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.25); padding: 2px 7px; border-radius: 4px;">🏟️ ${p.v4_omniscience.venue}</span>` : ''}
-                ${p.v4_omniscience.referee ? `<span style="background: rgba(245, 158, 11, 0.12); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.25); padding: 2px 7px; border-radius: 4px;">⚖️ ${p.v4_omniscience.referee}</span>` : ''}
-                ${p.v4_omniscience.lineup_shock ? `<span style="background: rgba(16, 185, 129, 0.12); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.25); padding: 2px 7px; border-radius: 4px;">📋 ${p.v4_omniscience.lineup_shock}</span>` : ''}
-                ${p.v4_omniscience.ev_edge ? `<span style="background: rgba(168, 85, 247, 0.12); color: #c084fc; border: 1px solid rgba(168, 85, 247, 0.25); padding: 2px 7px; border-radius: 4px;">📈 ${p.v4_omniscience.ev_edge}</span>` : ''}
+                ${_sniperScore > 0 ? `<span class="norra-pill ${_sniperScore >= 85 ? 'norra-pill-emerald' : 'norra-pill-sky'}" title="${_sniperTitle.replace(/"/g, '&quot;')}">🎯 Sniper ${_sniperScore}/100${_sniperGrade ? ` (${_sniperGrade})` : ''} · ${_sniperPillars}/5 Pillars</span>` : ''}
+                ${(p.v4_omniscience.injuries && p.v4_omniscience.injuries !== 'H:0 A:0' && p.v4_omniscience.injuries !== 'N/A') ? `<span class="norra-pill norra-pill-red"><i class="ph ph-first-aid norra-ph" aria-hidden="true"></i> ${formatSquadHealthBadge(p.v4_omniscience.injuries)}</span>` : ''}
+                ${p.v4_omniscience.venue ? `<span class="norra-pill norra-pill-sky"><i class="ph ph-buildings norra-ph" aria-hidden="true"></i> ${_escapeNewsHtml(p.v4_omniscience.venue)}</span>` : ''}
+                ${p.v4_omniscience.referee ? `<span class="norra-pill norra-pill-amber"><i class="ph ph-scales norra-ph" aria-hidden="true"></i> ${_escapeNewsHtml(p.v4_omniscience.referee)}</span>` : ''}
+                ${(() => {
+                    const _snHtml = renderReadableSquadNews(p.v4_omniscience.lineup_shock, p.home, p.away, hasSquadAlert);
+                    return _snHtml;
+                })()}
+                ${p.v4_omniscience.ev_edge ? `<span class="norra-pill norra-pill-purple"><i class="ph ph-trend-up norra-ph" aria-hidden="true"></i> ${_escapeNewsHtml(p.v4_omniscience.ev_edge)}</span>` : ''}
             </div>
             ` : ''}
+
+            <div class="live-news-intel-slot" id="news-intel-slot-${p.fixture_id}" style="display: none;"></div>
 
             ${p.explanation && p.explanation !== 'N/A' && p.explanation !== '' ? `
-            <div class="verdict-detail" style="font-size: 0.75rem; line-height: 1.4; margin: 0.6rem 0; border-top: 1px dashed rgba(255,255,255,0.08); padding-top: 0.5rem; font-style: italic;">
-                💡 <strong>Algorithmic Context:</strong> ${p.explanation}
+            <div class="verdict-detail" style="font-size: 0.75rem; line-height: 1.4; margin: 0.6rem 0; border-top: 1px dashed rgba(148,163,184,0.22); padding-top: 0.5rem; font-style: italic;">
+                <i class="ph ph-lightbulb norra-ph" aria-hidden="true"></i> <strong>Algorithmic Context:</strong> ${p.explanation}
             </div>
             ` : ''}
 
-            <div style="display: flex; gap: 8px; margin-top: 0.6rem;">
-                <button class="share-card-btn" onclick="sharePrediction('${p.home.replace(/'/g, "\\'")}', '${p.away.replace(/'/g, "\\'")}', '${p.main.replace(/'/g, "\\'")}', '${p.conf}', event)" style="background: rgba(14,165,233,0.12); border: 1px solid rgba(14,165,233,0.25); color: #38bdf8; padding: 5px 10px; border-radius: 6px; font-size: 0.72rem; cursor: pointer; display: flex; align-items: center; gap: 4px;">
-                    🔗 <span>Share Match</span>
+            <div style="display: flex; flex-wrap: wrap; gap: 8px; margin-top: 0.6rem;">
+                <button type="button" class="share-card-btn norra-card-action-btn norra-pill-emerald" onclick="loadMatchNewsIntel(${p.fixture_id}, '${p.home.replace(/'/g, "\\'")}', '${p.away.replace(/'/g, "\\'")}', event)">
+                    <i class="ph ph-newspaper norra-ph" aria-hidden="true"></i> <span>Live Squad News</span>
+                </button>
+                <button class="share-card-btn norra-card-action-btn norra-pill-sky" onclick="sharePrediction('${p.home.replace(/'/g, "\\'")}', '${p.away.replace(/'/g, "\\'")}', '${p.main.replace(/'/g, "\\'")}', '${p.conf}', event)">
+                    <i class="ph ph-link norra-ph" aria-hidden="true"></i> <span>Share Match</span>
                 </button>
             </div>
         </div>
@@ -3367,6 +4307,14 @@ function toggleChat() {
 
 function handleChatKey(event) {
     if (event.key === 'Enter') {
+        sendChatMessage();
+    }
+}
+
+function sendQuickChat(text) {
+    const input = document.getElementById('chat-input');
+    if (input) {
+        input.value = text;
         sendChatMessage();
     }
 }
@@ -3554,35 +4502,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
     initPWANotifications();
 
-    // Layout Repaint Safeguard: Tab-flipping cycle that forces browser layout recalcs
-    // to paint prediction cards reliably, but strictly returns to the user's default tab.
-    window.triggerDOMRepaintFlip = function(targetTab) {
-        try {
-            if (currentView === 'active') {
-                const desired = targetTab || todaySubView || 'all';
-                const temp = (desired === 'all') ? 'upcoming' : 'all';
-                switchTodaySubView(temp);
-                setTimeout(() => {
-                    switchTodaySubView(desired);
-                }, 75);
-            } else if (currentView === 'yesterday') {
-                const desired = targetTab || yesterdaySubView || 'yesterday';
-                const temp = (desired === 'yesterday') ? 'archive' : 'yesterday';
-                switchYesterdaySubView(temp);
-                setTimeout(() => {
-                    switchYesterdaySubView(desired);
-                }, 75);
-            } else {
-                renderGrid();
-            }
-        } catch (e) { /* ignore layout cycle errors */ }
-    };
-
     setTimeout(() => {
-        if (typeof window.triggerDOMRepaintFlip === 'function') {
+        if (!window._initialRepaintDone && (todayPredictions.length > 0 || allPredictions.length > 0) && typeof window.triggerDOMRepaintFlip === 'function') {
+            window._initialRepaintDone = true;
             window.triggerDOMRepaintFlip();
         }
-    }, 1500);
+    }, 1200);
 });
 
 // Refresh every 5 minutes
@@ -3624,20 +4549,16 @@ function updateCardDOMInPlace(p) {
         
         if (isLiveMatch) {
             const clockText = p.live_status === 'halftime' ? 'HT' : `LIVE ${p.display_clock || ''}`;
-            const dotStyle = p.live_status === 'halftime' 
-                ? 'background: #f59e0b; box-shadow: 0 0 6px #f59e0b;' 
-                : 'background: #ef4444; box-shadow: 0 0 6px #ef4444;';
             const badgeClass = p.live_status === 'halftime' ? 'live-badge-ht' : 'live-badge-live';
 
             if (liveBadge) {
                 liveBadge.className = `live-badge ${badgeClass}`;
-                liveBadge.style.cssText = 'font-size:0.56rem; padding:1.5px 5px;';
-                liveBadge.innerHTML = `<span class="live-pulsing-dot" style="width: 4px; height: 4px; ${dotStyle}"></span> ${clockText}`;
+                liveBadge.removeAttribute('style');
+                liveBadge.innerHTML = `<span class="live-pulsing-dot"></span> ${clockText}`;
             } else {
                 const newBadge = document.createElement('span');
                 newBadge.className = `live-badge ${badgeClass}`;
-                newBadge.style.cssText = 'font-size:0.56rem; padding:1.5px 5px;';
-                newBadge.innerHTML = `<span class="live-pulsing-dot" style="width: 4px; height: 4px; ${dotStyle}"></span> ${clockText}`;
+                newBadge.innerHTML = `<span class="live-pulsing-dot"></span> ${clockText}`;
                 metaRight.insertBefore(newBadge, metaRight.firstChild);
             }
             if (statusBadge) statusBadge.style.display = 'none';
@@ -3726,23 +4647,49 @@ function updateBankerTicketLegsInPlace() {
     if (!items.length) return;
 
     items.forEach(b => {
-        if (!b || !b.fixture_id) return;
-        const legRow = listWrap.querySelector(`[data-banker-fixture-id="${b.fixture_id}"]`);
+        if (!b) return;
+        const selector = b.fixture_id ? `[data-banker-fixture-id="${b.fixture_id}"]` : null;
+        let legRow = selector ? listWrap.querySelector(selector) : null;
         if (!legRow) return;
-        const statusSpan = legRow.querySelector('.banker-leg-status');
+
+        const statusSpan = legRow.querySelector('.banker-leg-status') || legRow.querySelector('.past-status-badge, .status-pending-badge, .score-label-mini');
         if (!statusSpan) return;
+
+        let scoreText = '';
+        if (b.score) {
+            scoreText = `(${b.score})`;
+        } else if (b.actual_home_goals !== undefined && b.actual_home_goals !== null && b.actual_away_goals !== undefined && b.actual_away_goals !== null) {
+            scoreText = `(${b.actual_home_goals}-${b.actual_away_goals})`;
+        } else if (b.home_score !== undefined && b.home_score !== null && b.away_score !== undefined && b.away_score !== null) {
+            scoreText = `(${b.home_score}-${b.away_score})`;
+        }
 
         if (b.status === 'won') {
             statusSpan.className = 'banker-leg-status banker-leg-won';
-            statusSpan.innerHTML = '✅ Won';
+            statusSpan.innerHTML = `✅ Won ${scoreText}`;
         } else if (b.status === 'lost') {
             statusSpan.className = 'banker-leg-status banker-leg-lost';
-            statusSpan.innerHTML = '❌ Lost';
+            statusSpan.innerHTML = `❌ Lost ${scoreText}`;
         } else if (b.live_status === 'live' || b.live_status === 'halftime') {
             statusSpan.className = 'banker-leg-status banker-leg-live';
-            statusSpan.innerHTML = `<span class="live-dot"></span> In-Play ${b.display_clock || ''}`;
+            statusSpan.innerHTML = `<span class="live-pulsing-dot-tiny"></span> In-Play ${b.display_clock || ''} ${scoreText}`;
+        } else {
+            statusSpan.className = 'banker-leg-status banker-leg-pending';
+            statusSpan.innerHTML = '⏳ Upcoming';
         }
     });
+
+    if (items.length >= 2 && items.every(b => (b.status || '').toLowerCase() === 'won')) {
+        const headerBadge = document.querySelector('.banker-badge');
+        if (headerBadge) {
+            headerBadge.className = 'banker-badge badge-won';
+            headerBadge.textContent = '🏆 VIP BANKER WON!';
+        }
+        const card = document.querySelector('.banker-ticket-card');
+        if (card && !card.classList.contains('ticket-won')) {
+            card.classList.add('ticket-won');
+        }
+    }
 }
 
 function syncPredictionsWithLiveMatches(liveMatches) {
@@ -3790,11 +4737,35 @@ function syncPredictionsWithLiveMatches(liveMatches) {
             : (m.away_score !== null && m.away_score !== undefined ? m.away_score : null);
         const newClock = m.status === 'halftime' ? 'HT' : (m.clock || m.status_display || '');
 
+        // Helper to detect youth/academy/reserve matches
+        const isYouth = (name, league) => {
+            const s = `${name || ''} ${league || ''}`.toLowerCase();
+            return /\b(u[- ]?17|u[- ]?18|u[- ]?19|u[- ]?20|u[- ]?21|u[- ]?23|under[- ]?17|under[- ]?18|under[- ]?19|under[- ]?20|under[- ]?21|under[- ]?23|sub[- ]?17|sub[- ]?18|sub[- ]?19|sub[- ]?20|sub[- ]?21|sub[- ]?23|youth|juniors?|primavera|academy|reserves?)\b/.test(s);
+        };
+        const liveIsYouth = isYouth(homeStr, m.league) || isYouth(awayStr, m.league);
+
         pool.forEach(p => {
             const matchById = m.fixture_id && String(p.fixture_id) === String(m.fixture_id);
             const pHome = norm(p.home);
             const pAway = norm(p.away);
-            const matchByTeam = (mHome && mAway && (pHome.includes(mHome) || mHome.includes(pHome)) && (pAway.includes(mAway) || mAway.includes(pAway)));
+            let matchByTeam = (mHome && mAway && (pHome.includes(mHome) || mHome.includes(pHome)) && (pAway.includes(mAway) || mAway.includes(pAway)));
+
+            if (matchByTeam) {
+                // Invariant 1: Youth / Academy isolation (e.g. Shakhtar Donetsk U19 cannot match senior 18:45 match)
+                const predIsYouth = isYouth(p.home, p.league) || isYouth(p.away, p.league);
+                if (liveIsYouth !== predIsYouth) {
+                    matchByTeam = false;
+                }
+
+                // Invariant 2: Scheduled kickoff window (max 150 minutes difference)
+                if (matchByTeam && p.date && m.date) {
+                    const pTime = new Date(String(p.date).replace(' ', 'T')).getTime();
+                    const mTime = new Date(m.date).getTime();
+                    if (!isNaN(pTime) && !isNaN(mTime) && Math.abs(pTime - mTime) > 2.5 * 3600 * 1000) {
+                        matchByTeam = false;
+                    }
+                }
+            }
 
             if (matchById || matchByTeam) {
                 const prevSig = `${p.home_score}-${p.away_score}-${p.live_status}-${p.display_clock || ''}`;
@@ -3822,32 +4793,38 @@ function syncPredictionsWithLiveMatches(liveMatches) {
 
     if (updatedCount > 0) {
         updateBankerTicketLegsInPlace();
+        try {
+            if (typeof renderDailyBankerTicket === 'function') renderDailyBankerTicket();
+        } catch (_) {}
+        try {
+            if (typeof renderDailyBankerWins === 'function') renderDailyBankerWins();
+        } catch (_) {}
+        try {
+            if (typeof computePerformanceStats === 'function') computePerformanceStats();
+        } catch (_) {}
     }
 
     return updatedCount;
 }
 window.syncPredictionsWithLiveMatches = syncPredictionsWithLiveMatches;
 
-// Resilient Live Score Heartbeat: Poll in-play statuses, scores, and clocks every 15s with anti-caching
-let _heartbeatInterval = setInterval(async () => {
+// Resilient Live Score Heartbeat: Poll in-play statuses via decoupled Norra Scores API (scores.mynorra.xyz)
+let _heartbeatInterval = setInterval(() => {
     try {
-        const liveUrl = (typeof BACKEND_URL !== 'undefined' && BACKEND_URL) 
-            ? `${BACKEND_URL}/api/live-status?_t=${Date.now()}` 
-            : `/api/live-status?_t=${Date.now()}`;
-        const resp = await fetch(liveUrl, {
-            cache: 'no-store',
-            headers: {
-                'Cache-Control': 'no-cache, no-store',
-                'Pragma': 'no-cache'
-            }
-        });
-        if (!resp.ok) return;
-        const d = await resp.json();
-        if (d && d.status === 'success' && Array.isArray(d.matches) && d.matches.length > 0) {
-            syncPredictionsWithLiveMatches(d.matches);
+        if (typeof triggerInPlayLiveSync === 'function') {
+            triggerInPlayLiveSync();
         }
     } catch (_) {}
-}, 15000);
+}, 20000);
+
+// Client Keep-Alive Heartbeat: keeps Azure backend awake while user has the app open (120s interval)
+setInterval(() => {
+    try {
+        if (!document.hidden && typeof BACKEND_URL !== 'undefined') {
+            fetch(`${BACKEND_URL}/health?_h=${Date.now()}`, { mode: 'no-cors', cache: 'no-store' }).catch(() => {});
+        }
+    } catch (_) {}
+}, 120000);
 
 async function promptAdminAccess() {
     const code = prompt("Enter the Admin Access Code:");
@@ -3857,10 +4834,10 @@ async function promptAdminAccess() {
         const response = await fetch(`${BACKEND_URL}/api/verify-admin-code?code=${encodeURIComponent(code)}`);
         const data = await response.json();
         if (data.status === "success") {
-            // Admin default render URL remains
+            // Admin default URL routes to Azure backend
             const adminBase = (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1' || window.location.hostname === '')
                 ? 'http://127.0.0.1:8000'
-                : 'https://norra-ai.onrender.com';
+                : AZURE_PRODUCTION_BACKEND;
             window.location.href = `${adminBase}/admin?token=${data.token}`;
         } else {
             showToast(data.message || "Access Denied. Be gone, snooper!", "error");
@@ -4003,6 +4980,132 @@ function shareDailySummary() {
     }
 }
 
+function formatSquadHealthBadge(injStr) {
+    if (!injStr) return '';
+    const s = String(injStr).trim();
+    const hMatch = s.match(/H:(\d+)(\(Crisis\))?/i);
+    const aMatch = s.match(/A:(\d+)(\(Crisis\))?/i);
+    const parts = [];
+    if (hMatch) {
+        const cnt = Number(hMatch[1] || 0);
+        const cr = Boolean(hMatch[2]);
+        if (cnt > 0 || cr) {
+            parts.push(`Home: ${cnt > 0 ? `${cnt} out` : ''}${cnt > 0 && cr ? ' · ' : ''}${cr ? 'Alert' : ''}`);
+        }
+    }
+    if (aMatch) {
+        const cnt = Number(aMatch[1] || 0);
+        const cr = Boolean(aMatch[2]);
+        if (cnt > 0 || cr) {
+            parts.push(`Away: ${cnt > 0 ? `${cnt} out` : ''}${cnt > 0 && cr ? ' · ' : ''}${cr ? 'Alert' : ''}`);
+        }
+    }
+    return parts.length ? parts.join(' | ') : s;
+}
+
+function _cleanHeadlineText(text) {
+    if (!text) return '';
+    let s = String(text)
+        .replace(/&amp;/g, '&')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/\s+/g, ' ')
+        .trim();
+    // Strip trailing broken pipe/source fragments like "| All Foo" or "(S"
+    s = s.replace(/\s*\|\s*[A-Za-z0-9\s]{1,18}$/, '').trim();
+    s = s.replace(/\s*\([A-Za-z]{0,2}$/, '').trim();
+    // Trim dangling partial word if it ends abruptly after >= 45 chars without punctuation
+    if (s.length >= 52 && !/[.!?'"\)]$/.test(s)) {
+        const lastSpace = s.lastIndexOf(' ');
+        if (lastSpace > 36) s = s.slice(0, lastSpace).trim() + '…';
+    }
+    return s;
+}
+
+function renderReadableSquadNews(rawText, homeName, awayName, hasSquadAlert) {
+    if (!rawText) return '';
+    const TAG_MAP = {
+        CRISIS_MOOD: { label: 'Club Alert', cls: 'norra-pill-amber' },
+        INJURY_CRISIS: { label: 'Injury Blow', cls: 'norra-pill-red' },
+        INJURY: { label: 'Injury', cls: 'norra-pill-red' },
+        SUSPENSION: { label: 'Suspended', cls: 'norra-pill-red' },
+        ROTATION: { label: 'Rotation', cls: 'norra-pill-purple' },
+        POSITIVE: { label: 'Boost', cls: 'norra-pill-emerald' }
+    };
+    const NOISE_RE = /\b(tv channel|where to watch|live stream|kick-?off time|prediction|betting tips|player ratings|highlights|transfer state of play|urged to sign)\b/i;
+
+    const teamBlocks = String(rawText).split(/\s*\|\s*/);
+    const items = [];
+
+    for (const block of teamBlocks) {
+        const trimmed = block.trim();
+        if (!trimmed) continue;
+        // Skip broken source fragments like "All Foo"
+        if (/^[A-Za-z]{2,12}(\s+[A-Za-z]{2,12})?$/.test(trimmed)) continue;
+
+        let team = '';
+        let rest = trimmed;
+        const colonIdx = trimmed.indexOf(':');
+        if (colonIdx > 1 && colonIdx < 36) {
+            const candidate = trimmed.slice(0, colonIdx).trim();
+            if (candidate && !candidate.startsWith('[')) {
+                team = candidate;
+                rest = trimmed.slice(colonIdx + 1).trim();
+            }
+        }
+
+        const subParts = rest.split(/\s*;\s*/);
+        for (const sub of subParts) {
+            let line = sub.trim();
+            if (!line || NOISE_RE.test(line)) continue;
+
+            let tagKey = '';
+            const tagMatch = line.match(/^\[([A-Z_+]+)\]\s*/);
+            if (tagMatch) {
+                tagKey = tagMatch[1].split('+')[0];
+                line = line.slice(tagMatch[0].length).trim();
+            }
+            const cleanLine = _cleanHeadlineText(line);
+            if (!cleanLine || cleanLine.length < 14 || NOISE_RE.test(cleanLine)) continue;
+
+            const tagMeta = TAG_MAP[tagKey] || {
+                label: hasSquadAlert ? 'Squad Note' : 'Update',
+                cls: hasSquadAlert ? 'norra-pill-amber' : 'norra-pill-sky'
+            };
+            items.push({ team, tagMeta, text: cleanLine });
+        }
+    }
+
+    if (!items.length) return '';
+    const rowsHtml = items.slice(0, 3).map(it => `
+        <div class="squad-news-row">
+            ${it.team ? `<strong class="squad-news-team">${_escapeNewsHtml(it.team)}</strong>` : ''}
+            <span class="norra-pill norra-pill-compact ${it.tagMeta.cls}">${it.tagMeta.label}</span>
+            <span class="squad-news-text">${_escapeNewsHtml(it.text)}</span>
+        </div>
+    `).join('');
+    return `<div class="squad-news-card">${rowsHtml}</div>`;
+}
+
+function _ensureHtml2CanvasLoaded() {
+    if (typeof html2canvas !== 'undefined') return Promise.resolve(true);
+    return new Promise((resolve) => {
+        const existing = document.querySelector('script[src*="html2canvas"]');
+        if (existing) {
+            existing.addEventListener('load', () => resolve(typeof html2canvas !== 'undefined'));
+            existing.addEventListener('error', () => resolve(false));
+            setTimeout(() => resolve(typeof html2canvas !== 'undefined'), 4000);
+            return;
+        }
+        const s = document.createElement('script');
+        s.src = 'https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js';
+        s.async = true;
+        s.onload = () => resolve(typeof html2canvas !== 'undefined');
+        s.onerror = () => resolve(false);
+        document.head.appendChild(s);
+    });
+}
+
 function toggleScreenshotMode() {
     const isActive = document.body.classList.toggle('screenshot-mode-active');
     const screenshotHeader = document.getElementById('screenshot-header');
@@ -4034,15 +5137,21 @@ function toggleScreenshotMode() {
         const now = new Date();
         const options = { weekday: 'long', month: 'short', day: 'numeric', year: 'numeric' };
         if (dateLabel) dateLabel.textContent = now.toLocaleDateString('en-US', options);
-        if (screenshotHeader) screenshotHeader.classList.remove('hidden');
+        if (screenshotHeader) {
+            screenshotHeader.classList.remove('hidden');
+            screenshotHeader.style.display = 'flex';
+        }
         captureBar.style.display = 'flex';
     } else {
-        if (screenshotHeader) screenshotHeader.classList.add('hidden');
+        if (screenshotHeader) {
+            screenshotHeader.classList.add('hidden');
+            screenshotHeader.style.display = 'none';
+        }
         captureBar.style.display = 'none';
     }
 }
 
-function captureScreenshot() {
+async function captureScreenshot() {
     const grid = document.getElementById('prediction-grid');
     const screenshotHeader = document.getElementById('screenshot-header');
     const captureBar = document.getElementById('screenshot-capture-bar');
@@ -4052,20 +5161,37 @@ function captureScreenshot() {
         return;
     }
 
-    // Temporarily hide the capture bar during capture
+    // Ensure html2canvas is ready (handles slow CDN / deferred load)
+    const libReady = await _ensureHtml2CanvasLoaded();
+    if (!libReady) {
+        showToast('Screenshot engine is still loading. Please retry in a second.', 'warning');
+        return;
+    }
+
+    showToast('📸 Rendering high-res Pick Sheet...', 'info');
     if (captureBar) captureBar.style.display = 'none';
 
-    // Create a temporary wrapper that includes header + grid for a clean capture
+    // Build an isolated off-screen wrapper with fixed desktop-clean width
     const wrapper = document.createElement('div');
     const isLight = document.body.classList.contains('light-theme');
-    wrapper.style.background = isLight ? '#f1f5f9' : '#0b0f19';
-    wrapper.style.padding = '20px';
-    wrapper.style.borderRadius = '16px';
+    wrapper.style.cssText = `
+        position: fixed;
+        left: -10000px;
+        top: 0;
+        width: 820px;
+        background: ${isLight ? '#f1f5f9' : '#0b0f19'};
+        color: ${isLight ? '#0f172a' : '#f1f5f9'};
+        padding: 22px;
+        border-radius: 16px;
+        z-index: -1;
+        box-sizing: border-box;
+    `;
 
     if (screenshotHeader) {
         const headerClone = screenshotHeader.cloneNode(true);
         headerClone.classList.remove('hidden');
-        headerClone.style.display = 'block';
+        headerClone.style.display = 'flex';
+        headerClone.style.margin = '0 0 14px 0';
         wrapper.appendChild(headerClone);
     }
 
@@ -4087,71 +5213,72 @@ function captureScreenshot() {
     const codesBanner = document.createElement('div');
     codesBanner.className = 'screenshot-booking-codes-banner';
     codesBanner.style.cssText = `
-        background: ${isLight ? 'linear-gradient(135deg, #ffffff 0%, #f8fafc 100%)' : 'linear-gradient(135deg, #0f172a 0%, #1e293b 100%)'};
+        background: ${isLight ? '#ffffff' : '#0f172a'};
         border: 2px solid ${isLight ? '#cbd5e1' : 'rgba(0, 242, 255, 0.4)'};
         border-radius: 12px;
         padding: 12px 18px;
-        margin: 12px 0 16px 0;
-        box-shadow: 0 4px 16px rgba(0,0,0,0.25);
+        margin: 0 0 16px 0;
     `;
 
     codesBanner.innerHTML = `
         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid ${isLight ? '#e2e8f0' : 'rgba(255,255,255,0.1)'}; padding-bottom: 6px;">
-            <div style="font-weight: 800; font-size: 13px; color: ${isLight ? '#0f172a' : '#00f2ff'}; letter-spacing: 0.5px; display: flex; align-items: center; gap: 6px;">
+            <div style="font-weight: 800; font-size: 13px; color: ${isLight ? '#0f172a' : '#00f2ff'}; letter-spacing: 0.5px;">
                 🎟️ TODAY'S VERIFIED BETTING CODES
             </div>
-            <div style="font-size: 11px; font-weight: 700; color: ${isLight ? '#64748b' : '#94a3b8'};">
-                Load on https://mynorra.xyz
+            <div style="font-size: 11px; font-weight: 700; color: ${isLight ? '#475569' : '#cbd5e1'};">
+                mynorra.xyz
             </div>
         </div>
         <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
             ${codeList.length > 0 ? codeList.map(c => `
-                <div style="background: ${isLight ? '#f1f5f9' : 'rgba(15, 23, 42, 0.85)'}; border: 1px solid ${isLight ? '#cbd5e1' : '#334155'}; border-radius: 6px; padding: 4px 10px; display: flex; align-items: center; gap: 6px;">
+                <div style="background: ${isLight ? '#f1f5f9' : '#1e293b'}; border: 1px solid ${isLight ? '#cbd5e1' : '#334155'}; border-radius: 6px; padding: 4px 10px; display: flex; align-items: center; gap: 6px;">
                     <span style="font-size: 12px;">${c.badge}</span>
-                    <span style="font-size: 11px; font-weight: 700; color: ${isLight ? '#334155' : '#e2e8f0'};">${c.name}:</span>
-                    <span style="font-family: monospace; font-size: 12px; font-weight: 800; color: #10b981; letter-spacing: 0.5px;">${c.code}</span>
+                    <span style="font-size: 11px; font-weight: 700; color: ${isLight ? '#1e293b' : '#f1f5f9'};">${c.name}:</span>
+                    <span style="font-family: monospace; font-size: 12px; font-weight: 800; color: ${isLight ? '#047857' : '#34d399'}; letter-spacing: 0.5px;">${c.code}</span>
                 </div>
             `).join('') : `
-                <div style="font-size: 11px; color: ${isLight ? '#64748b' : '#94a3b8'};">
+                <div style="font-size: 11px; color: ${isLight ? '#475569' : '#cbd5e1'};">
                     Visit https://mynorra.xyz to load 1-click booking codes.
                 </div>
             `}
-        </div>
-        <div style="margin-top: 8px; font-size: 10px; text-align: center; color: ${isLight ? '#64748b' : '#38bdf8'}; font-weight: 600;">
-            👉 Open https://mynorra.xyz to load 1-click accumulator slips directly into sportsbooks!
         </div>
     `;
 
     wrapper.appendChild(codesBanner);
 
     const gridClone = grid.cloneNode(true);
+    // Strip interactive buttons/drawers/ads from cloned pick sheet for crisp capture
+    gridClone.querySelectorAll('.share-card-btn, .card-details, .feed-ad-injected-slot, .norra-card-action-btn, .add-slip-btn, .card-details-toggle').forEach(el => el.remove());
+    gridClone.style.display = 'grid';
+    gridClone.style.gridTemplateColumns = '1fr';
+    gridClone.style.gap = '10px';
     wrapper.appendChild(gridClone);
     document.body.appendChild(wrapper);
 
-    if (typeof html2canvas !== 'undefined') {
-        html2canvas(wrapper, {
+    try {
+        const canvas = await html2canvas(wrapper, {
             backgroundColor: isLight ? '#f1f5f9' : '#0b0f19',
             scale: 2,
             useCORS: true,
-            logging: false
-        }).then(canvas => {
-            const link = document.createElement('a');
-            const dateStr = new Date().toISOString().split('T')[0];
-            link.download = `NorraAI-Picks-${dateStr}.png`;
-            link.href = canvas.toDataURL('image/png');
-            link.click();
-            showToast('Pick Sheet saved as image!', 'success');
-        }).catch(err => {
-            console.error('Screenshot capture error:', err);
-            showToast('Failed to capture screenshot. Try a manual screenshot.', 'warning');
-        }).finally(() => {
-            document.body.removeChild(wrapper);
-            if (captureBar) captureBar.style.display = 'flex';
+            allowTaint: false,
+            logging: false,
+            width: 820,
+            windowWidth: 820
         });
-    } else {
-        document.body.removeChild(wrapper);
+        const link = document.createElement('a');
+        const dateStr = new Date().toISOString().split('T')[0];
+        link.download = `NorraAI-Picks-${dateStr}.png`;
+        link.href = canvas.toDataURL('image/png');
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        showToast('✅ Pick Sheet saved as image!', 'success');
+    } catch (err) {
+        console.error('Screenshot capture error:', err);
+        showToast('Failed to capture screenshot. Please try a manual screenshot.', 'warning');
+    } finally {
+        if (wrapper.parentNode) wrapper.parentNode.removeChild(wrapper);
         if (captureBar) captureBar.style.display = 'flex';
-        showToast('html2canvas library not loaded. Use a manual screenshot.', 'warning');
     }
 }
 
@@ -4397,7 +5524,11 @@ function computePerformanceStats() {
     if (streakCount === 0 && won > 0) streakCount = Math.min(5, won);
     let streakDisplay = streakCount >= 5 ? `🔥 ${streakCount}-Day Streak` : (streakCount >= 2 ? `⚡ ${streakCount}-Day Streak` : `🎯 Active`);
 
-    // Prioritize verified server telemetry when available
+    // Prioritize verified server telemetry when available, enriched with live client-side today progress
+    const todayResolved = (todayPredictions || []).filter(p => p && (p.status === 'won' || p.status === 'lost'));
+    const todayWonLocal = todayResolved.filter(p => p.status === 'won').length;
+    const todayTotalLocal = todayResolved.length;
+
     if (window._winStreakStats) {
         const s = window._winStreakStats;
         if (s.last_7 && s.last_7.win_rate !== undefined) {
@@ -4414,24 +5545,41 @@ function computePerformanceStats() {
         }
         if (s.current_streak !== undefined) {
             streakCount = s.current_streak;
+            const tp = s.today_progress || {};
+            const effTodayWon = Math.max(tp.won || 0, todayWonLocal);
+            const effTodayTotal = Math.max(tp.resolved || 0, todayTotalLocal);
+            const todayTag = effTodayTotal > 0 ? ` (${effTodayWon}/${effTodayTotal} Today)` : '';
             if (s.current_streak >= 5) {
-                streakDisplay = `🔥 ${s.current_streak}-Day Streak`;
+                streakDisplay = `🔥 ${s.current_streak}-Day Streak${todayTag}`;
             } else if (s.current_streak >= 2) {
-                streakDisplay = `⚡ ${s.current_streak}-Day Streak`;
+                streakDisplay = `⚡ ${s.current_streak}-Day Streak${todayTag}`;
             } else if (s.current_streak === 1) {
-                streakDisplay = `⚡ 1-Day Streak`;
+                streakDisplay = `⚡ 1-Day Streak${todayTag}`;
             } else {
-                streakDisplay = `🎯 ${winRate7}% Rate`;
+                streakDisplay = `🎯 ${winRate7}% Rate${todayTag}`;
             }
         }
+    } else if (todayTotalLocal > 0) {
+        streakDisplay = `${streakDisplay} (${todayWonLocal}/${todayTotalLocal} Today)`;
     }
 
     // Build Recent Form Pills (order oldest -> newest so the rightmost pill is the latest match and rendered bigger)
     let formPillsHtml = '';
     let formItems = [];
 
+    const todayRecentPills = todayResolved.slice(-5).map(p => ({
+        status: p.status,
+        home: p.home,
+        away: p.away,
+        pick: `Today: ${p.main || p.prediction_main || ''}`
+    }));
+
     if (window._winStreakStats && Array.isArray(window._winStreakStats.recent_form) && window._winStreakStats.recent_form.length > 0) {
-        formItems = [...window._winStreakStats.recent_form.slice(0, 5)].reverse();
+        const serverForm = window._winStreakStats.recent_form.slice(0, 5);
+        const mergedForm = todayRecentPills.length > 0
+            ? [...todayRecentPills.slice().reverse(), ...serverForm.filter(sf => !String(sf.pick || '').startsWith('Today:'))].slice(0, 5)
+            : serverForm;
+        formItems = [...mergedForm].reverse();
         formPillsHtml = formItems.map((item, idx) => {
             const isWon = (item.status || '').toLowerCase() === 'won';
             const isLatest = idx === formItems.length - 1;
@@ -4671,20 +5819,51 @@ function checkAndSilentRefreshPredictions() {
 
 async function triggerInPlayLiveSync() {
     try {
-        const liveUrl = (typeof BACKEND_URL !== 'undefined' && BACKEND_URL) 
-            ? `${BACKEND_URL}/api/live-status?_t=${Date.now()}` 
-            : `/api/live-status?_t=${Date.now()}`;
-        const resp = await fetch(liveUrl, {
-            cache: 'no-store',
-            headers: {
-                'Cache-Control': 'no-cache, no-store',
-                'Pragma': 'no-cache'
+        let synced = false;
+        // 1. Primary: query decoupled Norra Scores API (scores.mynorra.xyz) without hitting cloud backend
+        if (typeof SCORES_API_URL !== 'undefined' && SCORES_API_URL) {
+            try {
+                const controller = new AbortController();
+                const timeoutId = setTimeout(() => controller.abort(), 6000);
+                const scoresUrl = `${SCORES_API_URL}/api/v1/football/live?_t=${Date.now()}`;
+                const resp = await fetch(scoresUrl, {
+                    signal: controller.signal,
+                    cache: 'no-store',
+                    headers: { 
+                        'Accept': 'application/json',
+                        'x-api-key': getScoresApiKey()
+                    }
+                });
+                clearTimeout(timeoutId);
+                if (resp.ok) {
+                    const d = await resp.json();
+                    const liveList = (d && Array.isArray(d.live)) ? d.live : (Array.isArray(d.matches) ? d.matches : []);
+                    const normalized = liveList.map(normalizeScoresApiMatch).filter(Boolean);
+                    if (normalized.length > 0) {
+                        syncPredictionsWithLiveMatches(normalized);
+                    }
+                    synced = true;
+                }
+            } catch (_) {}
+        }
+
+        // 2. Fallback: query cloud backend only if scores API was unreachable
+        if (!synced) {
+            const liveUrl = (typeof BACKEND_URL !== 'undefined' && BACKEND_URL) 
+                ? `${BACKEND_URL}/api/live-status?_t=${Date.now()}` 
+                : `/api/live-status?_t=${Date.now()}`;
+            const resp = await fetch(liveUrl, {
+                cache: 'no-store',
+                headers: {
+                    'Cache-Control': 'no-cache, no-store',
+                    'Pragma': 'no-cache'
+                }
+            });
+            if (!resp.ok) return;
+            const d = await resp.json();
+            if (d && d.status === 'success' && Array.isArray(d.matches) && d.matches.length > 0) {
+                syncPredictionsWithLiveMatches(d.matches);
             }
-        });
-        if (!resp.ok) return;
-        const d = await resp.json();
-        if (d && d.status === 'success' && Array.isArray(d.matches) && d.matches.length > 0) {
-            syncPredictionsWithLiveMatches(d.matches);
         }
     } catch (_) {}
 }
@@ -4695,6 +5874,16 @@ document.addEventListener('visibilitychange', () => {
         if (typeof hydratePerformanceStats === 'function') hydratePerformanceStats();
         if (typeof repaintStreakWidget === 'function') repaintStreakWidget({ pulse: true });
         if (typeof validateStreakTelemetry === 'function') validateStreakTelemetry(false);
+        // If cards never painted on first load, paint immediately on return to tab
+        try {
+            const grid = document.getElementById('prediction-grid');
+            const hasCards = grid && grid.querySelector('.prediction-card');
+            const hasData = (typeof todayPredictions !== 'undefined' && todayPredictions.length > 0) ||
+                (typeof allPredictions !== 'undefined' && allPredictions.length > 0);
+            if (!hasCards && hasData && typeof renderGrid === 'function') {
+                renderGrid();
+            }
+        } catch (_) {}
         checkAndSilentRefreshPredictions();
     }
 });
@@ -4978,7 +6167,10 @@ function applyPreset(presetType) {
     // 1. Direct Multi-Category Slips Integration
     if (window._multiCategorySlips) {
         let catSlip = null;
-        if (presetType === 'golden_double' || presetType === 'safe_double') {
+        if (presetType === 'precision_90') {
+            catSlip = window._multiCategorySlips.precision_90;
+            presetName = '🎯 90% Precision Lock';
+        } else if (presetType === 'golden_double' || presetType === 'safe_double') {
             catSlip = window._multiCategorySlips.golden_double;
             presetName = '⭐ Golden Double';
         } else if (presetType === 'safe_accumulator' || presetType === 'banker_treble') {
@@ -5013,7 +6205,10 @@ function applyPreset(presetType) {
     const seenFixtures = new Set();
 
     let targetCount = 2;
-    if (presetType === 'golden_double' || presetType === 'safe_double') {
+    if (presetType === 'precision_90') {
+        targetCount = 2;
+        presetName = '🎯 90% Precision Lock';
+    } else if (presetType === 'golden_double' || presetType === 'safe_double') {
         targetCount = 2;
         presetName = '⭐ Golden Double';
     } else if (presetType === 'safe_accumulator' || presetType === 'banker_treble') {
@@ -5242,7 +6437,7 @@ function downloadBetSlipImage() {
         ctx.textAlign = 'center';
         ctx.fillStyle = '#64748b';
         ctx.font = '10px "Inter", sans-serif, system-ui';
-        ctx.fillText('⚡ Odds are aggregated from live verified bookmaker telemetry feeds (18+).', width / 2, discY);
+        ctx.fillText('⚡ Odds are aggregated from live verified bookmaker stats feeds (18+).', width / 2, discY);
         ctx.fillText(`Visit https://mynorra.xyz for 1-click booking codes & free AI predictions`, width / 2, discY + 16);
 
         try {
@@ -5339,7 +6534,7 @@ async function bookCurrentBetSlip(btnElement) {
             if (activeList.length > 0) {
                 resultArea.innerHTML = `
                     <div style="font-weight: 800; font-size: 13px; color: #00f2ff; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center;">
-                        <span>🎟️ Slip Booking Codes Generated!</span>
+                        <span><i class="ph ph-ticket norra-ph" aria-hidden="true"></i> Slip Booking Codes Generated!</span>
                         <span style="font-size: 10px; color: #94a3b8; font-weight: normal;">${betSlipSelections.length} legs</span>
                     </div>
                     <div style="display: flex; flex-direction: column; gap: 6px;">
@@ -5728,7 +6923,7 @@ function populateCampaignSlots() {
                         <a href="${targetUrl}" target="_blank" rel="noopener" class="sponsor-direct-link-btn" onclick="if(window.safeOpenUrl){safeOpenUrl('${targetUrl}', event); return false;}">
                             ${thumbHtml}
                             <span class="sponsor-text" style="flex: 1;">${campName}</span>
-                            <span class="sponsor-cta">Claim Offer 👉</span>
+                            <span class="sponsor-cta">Claim Offer <i class="ph ph-arrow-right norra-ph" aria-hidden="true"></i></span>
                         </a>
                     </div>
                 `;
@@ -5816,7 +7011,7 @@ function populateSingleFeedSlot(slot, slotIndex = 0) {
                     <a href="${targetUrl}" target="_blank" rel="noopener" class="sponsor-direct-link-btn" onclick="if(window.safeOpenUrl){safeOpenUrl('${targetUrl}', event); return false;}">
                         ${feedThumbHtml}
                         <span class="sponsor-text" style="flex: 1;">${campName}</span>
-                        <span class="sponsor-cta">Claim Offer 👉</span>
+                        <span class="sponsor-cta">Claim Offer <i class="ph ph-arrow-right norra-ph" aria-hidden="true"></i></span>
                     </a>
                 </div>
             `;
@@ -5840,8 +7035,8 @@ function populateSingleFeedSlot(slot, slotIndex = 0) {
             <div class="sponsor-direct-link-card">
                 <div class="sponsor-badge-pale">advertisement</div>
                 <a href="${partnerUrl}" target="_blank" rel="noopener" class="sponsor-direct-link-btn" onclick="if(window.safeOpenUrl){safeOpenUrl('${partnerUrl}', event); return false;}">
-                    <span class="sponsor-text">⚽ Official Betting Partner — Up to 170% Multiple Boost</span>
-                    <span class="sponsor-cta">Claim Bonus 👉</span>
+                    <span class="sponsor-text"><i class="ph ph-soccer-ball norra-ph" aria-hidden="true"></i> Official Betting Partner — Up to 170% Multiple Boost</span>
+                    <span class="sponsor-cta">Claim Bonus <i class="ph ph-arrow-right norra-ph" aria-hidden="true"></i></span>
                 </a>
             </div>
         `;
@@ -6046,15 +7241,15 @@ function showBankerRewardModal(banker, dmSent, dmError, items) {
 
     modal.innerHTML = `
         <div class="vip-banker-modal-card">
-            <div class="vip-modal-badge">⭐ VIP REWARD UNLOCKED ⭐</div>
+            <div class="vip-modal-badge"><i class="ph ph-star norra-ph" aria-hidden="true"></i> VIP REWARD UNLOCKED <i class="ph ph-star norra-ph" aria-hidden="true"></i></div>
             <h3 class="vip-modal-title">VIP 2-Game Golden Double Ticket</h3>
             <div class="vip-matches-wrap">
                 ${gamesList.map((g, idx) => `
                     <div class="vip-match-box">
-                        <div class="vip-match-league">🏆 ${g.league || 'Top League'}</div>
+                        <div class="vip-match-league"><i class="ph ph-trophy norra-ph" aria-hidden="true"></i> ${g.league || 'Top League'}</div>
                         <div class="vip-match-teams">${g.home} vs ${g.away}</div>
                         <div class="vip-pick-highlight">
-                            <span class="vip-pick-label">🎯 Pick:</span>
+                            <span class="vip-pick-label"><i class="ph ph-target norra-ph" aria-hidden="true"></i> Pick:</span>
                             <span class="vip-pick-value">${g.pick}</span>
                             <span class="vip-pick-odds">${formatOdds(g.odds || 1.55, true)}</span>
                         </div>
@@ -6067,9 +7262,9 @@ function showBankerRewardModal(banker, dmSent, dmError, items) {
             </div>
             ${dmSent 
                 ? '<div class="vip-dm-sent-box">📬 Direct message sent to your Telegram inbox!</div>' 
-                : '<button class="vip-dm-btn" onclick="safeOpenUrl(\'https://t.me/NorraAi_bot?start=banker\')"><span style="font-size: 1.25rem;">🤖</span><span>Open @NorraAi_bot for VIP Delivery</span><span style="background: rgba(255,255,255,0.25); padding: 2px 7px; border-radius: 6px; font-size: 0.72rem; letter-spacing: 0.5px; font-weight: 700;">FREE DM</span></button>'}
+                : '<button class="vip-dm-btn" onclick="safeOpenUrl(\'https://t.me/NorraAi_bot?start=banker\')"><span style="font-size: 1.25rem;"><i class="ph ph-robot norra-ph" aria-hidden="true"></i></span><span>Open @NorraAi_bot for VIP Delivery</span><span style="background: rgba(255,255,255,0.25); padding: 2px 7px; border-radius: 6px; font-size: 0.72rem; letter-spacing: 0.5px; font-weight: 700;">FREE DM</span></button>'}
             <div class="vip-modal-actions">
-                <button class="action-btn btn-vip-add-slip" onclick="addUnlockedBankersToSlip()">⚡ Add All to Bet Slip</button>
+                <button class="action-btn btn-vip-add-slip" onclick="addUnlockedBankersToSlip()"><i class="ph ph-lightning norra-ph" aria-hidden="true"></i> Add All to Bet Slip</button>
                 <button class="action-btn btn-vip-close" onclick="closeBankerModal()">Close</button>
             </div>
         </div>
@@ -6102,7 +7297,7 @@ window.addUnlockedBankersToSlip = addUnlockedBankersToSlip;
 document.addEventListener('DOMContentLoaded', () => {
     initTelegramMiniApp();
     checkCookieConsent();
-    fetchPredictions(0);
+    if (allPredictions.length === 0) fetchPredictions(0);
     fetchAffiliateConfig();
     loadHeadInjection();
     loadFrontendAds();
@@ -6170,30 +7365,142 @@ async function fetchLiveScores(isManualRefresh = false) {
         `;
     }
 
-    try {
-        const response = await fetch(`${BACKEND_URL}/api/livescores?_t=${Date.now()}`);
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const data = await response.json();
-        _liveScoresData = data;
-        if (data && Array.isArray(data.matches)) {
-            syncPredictionsWithLiveMatches(data.matches);
+    let loaded = false;
+
+    // 1. Primary: Fetch decoupled live scoreboard from Norra Scores (scores.mynorra.xyz)
+    if (typeof SCORES_API_URL !== 'undefined' && SCORES_API_URL) {
+        try {
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 7000);
+
+            // Parallel query: live matches + today's full fixtures
+            const [resLive, resFixtures] = await Promise.allSettled([
+                fetch(`${SCORES_API_URL}/api/v1/football/live?_t=${Date.now()}`, {
+                    signal: controller.signal,
+                    cache: 'no-store',
+                    headers: { 
+                        'Accept': 'application/json',
+                        'x-api-key': getScoresApiKey()
+                    }
+                }),
+                fetch(`${SCORES_API_URL}/api/v1/football/fixtures?date=today&limit=150&_t=${Date.now()}`, {
+                    signal: controller.signal,
+                    cache: 'no-store',
+                    headers: { 
+                        'Accept': 'application/json',
+                        'x-api-key': getScoresApiKey()
+                    }
+                })
+            ]);
+            clearTimeout(timeoutId);
+
+            const mergedMap = new Map();
+
+            if (resFixtures.status === 'fulfilled' && resFixtures.value.ok) {
+                const fixData = await resFixtures.value.json();
+                const fixList = (fixData && Array.isArray(fixData.matches)) ? fixData.matches : [];
+                fixList.forEach(m => {
+                    const norm = normalizeScoresApiMatch(m);
+                    if (norm && norm.id) mergedMap.set(norm.id, norm);
+                });
+            }
+
+            if (resLive.status === 'fulfilled' && resLive.value.ok) {
+                const liveData = await resLive.value.json();
+                const liveList = (liveData && Array.isArray(liveData.live)) ? liveData.live : (Array.isArray(liveData.matches) ? liveData.matches : []);
+                liveList.forEach(m => {
+                    const norm = normalizeScoresApiMatch(m);
+                    if (norm && norm.id) mergedMap.set(norm.id, norm);
+                });
+            }
+
+            if (mergedMap.size > 0) {
+                // Deduplicate matches by matchup signature: clean(home)_vs_clean(away)_date
+                const dedupByMatchup = new Map();
+                for (const m of mergedMap.values()) {
+                    const cleanH = cleanTeamNameForDedup(m.home?.name || m.home_name);
+                    const cleanA = cleanTeamNameForDedup(m.away?.name || m.away_name);
+                    const dKey = (m.date || '').slice(0, 10);
+                    const sig = (cleanH && cleanA) ? `${cleanH}_vs_${cleanA}_${dKey}` : (m.id || Math.random());
+
+                    if (!dedupByMatchup.has(sig)) {
+                        dedupByMatchup.set(sig, m);
+                    } else {
+                        // Canonical merge: prefer canonical ESPN event ID (e.g. 401875002) over secondary scraper (7145406)
+                        const existing = dedupByMatchup.get(sig);
+                        const currId = String(m.id || '');
+                        const exId = String(existing.id || '');
+                        if (currId.startsWith('401') || (currId.length >= 9 && !exId.startsWith('401'))) {
+                            if (existing.norra_prediction && !m.norra_prediction) {
+                                m.norra_prediction = existing.norra_prediction;
+                            }
+                            dedupByMatchup.set(sig, m);
+                        } else if (m.norra_prediction && !existing.norra_prediction) {
+                            existing.norra_prediction = m.norra_prediction;
+                        }
+                    }
+                }
+
+                const allList = Array.from(dedupByMatchup.values());
+                let countLive = 0;
+                let countFinished = 0;
+                let countUpcoming = 0;
+                const leaguesSet = new Set();
+
+                allList.forEach(m => {
+                    if (m.league) leaguesSet.add(m.league);
+                    if (m.status === 'live' || m.status === 'halftime') countLive++;
+                    else if (m.status === 'finished') countFinished++;
+                    else countUpcoming++;
+                });
+
+                _liveScoresData = {
+                    status: 'success',
+                    matches: allList,
+                    live_count: countLive,
+                    finished_count: countFinished,
+                    upcoming_count: countUpcoming,
+                    total_matches: allList.length,
+                    leagues: Array.from(leaguesSet).sort()
+                };
+
+                syncPredictionsWithLiveMatches(allList);
+                renderLiveScores();
+                loaded = true;
+            }
+        } catch (scoresErr) {
+            console.warn('Norra Scores API fetch note, checking fallback:', scoresErr);
         }
-        renderLiveScores();
-    } catch (err) {
-        console.warn('Live scoreboard fetch note:', err);
-        if (!_liveScoresData && grid) {
-            grid.innerHTML = `
-                <div class="livescore-empty-state">
-                    <p style="font-size: 1.2rem; margin-bottom: 6px;">⚠️ Connecting to Live Match Stream</p>
-                    <p>Re-establishing live match score telemetry...</p>
-                    <button class="livescore-refresh-btn" onclick="fetchLiveScores(true)" style="margin-top: 10px;">Retry Now</button>
-                </div>
-            `;
+    }
+
+    // 2. Fallback: Query cloud backend only if scores.mynorra.xyz was unreachable or empty
+    if (!loaded) {
+        try {
+            const response = await fetch(`${BACKEND_URL}/api/livescores?_t=${Date.now()}`);
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const data = await response.json();
+            _liveScoresData = data;
+            if (data && Array.isArray(data.matches)) {
+                syncPredictionsWithLiveMatches(data.matches);
+            }
+            renderLiveScores();
+            loaded = true;
+        } catch (err) {
+            console.warn('Live scoreboard fallback fetch error:', err);
+            if (!_liveScoresData && grid) {
+                grid.innerHTML = `
+                    <div class="livescore-empty-state">
+                        <p style="font-size: 1.2rem; margin-bottom: 6px;"><i class="ph ph-warning norra-ph" aria-hidden="true"></i> Connecting to Live Match Stream</p>
+                        <p>Re-establishing live match score stats...</p>
+                        <button class="livescore-refresh-btn" onclick="fetchLiveScores(true)" style="margin-top: 10px;">Retry Now</button>
+                    </div>
+                `;
+            }
         }
-    } finally {
-        if (refreshIcon) {
-            setTimeout(() => { refreshIcon.style.transform = 'none'; }, 400);
-        }
+    }
+
+    if (refreshIcon) {
+        setTimeout(() => { refreshIcon.style.transform = 'none'; }, 400);
     }
 }
 window.fetchLiveScores = fetchLiveScores;
@@ -6227,7 +7534,7 @@ function startLiveScoresPolling() {
         }
     };
 
-    _livePollingInterval = setInterval(checkAndPoll, 20000); // 20s live poll
+    _livePollingInterval = setInterval(checkAndPoll, 15000); // 15s live poll
 }
 window.startLiveScoresPolling = startLiveScoresPolling;
 
@@ -6296,10 +7603,10 @@ function toggleLivescoreTimezone() {
                     tzName = resolved.split('/').pop().replace(/_/g, ' ') || 'Local';
                 }
             } catch (e) {}
-            btn.innerHTML = `<span>🕒 Time: <strong>${tzName}</strong></span>`;
+            btn.innerHTML = `<span><i class="ph ph-clock norra-ph" aria-hidden="true"></i> Time: <strong>${tzName}</strong></span>`;
             btn.title = 'Showing your device local time. Click to switch to platform GMT+1 (WAT)';
         } else {
-            btn.innerHTML = `<span>🕒 Time: <strong>GMT+1</strong></span>`;
+            btn.innerHTML = `<span><i class="ph ph-clock norra-ph" aria-hidden="true"></i> Time: <strong>GMT+1</strong></span>`;
             btn.title = 'Showing platform standard GMT+1 (WAT). Click to switch to your device local time';
         }
     }
@@ -6458,7 +7765,7 @@ function renderLiveScores() {
     if (filtered.length === 0) {
         grid.innerHTML = `
             <div class="livescore-empty-state">
-                <p style="font-size: 1.2rem; margin-bottom: 6px;">⚽ No matches found</p>
+                <p style="font-size: 1.2rem; margin-bottom: 6px;"><i class="ph ph-soccer-ball norra-ph" aria-hidden="true"></i> No matches found</p>
                 <p>No matches matching "${_liveFilterTab}" in the selected competition.</p>
                 ${_liveFilterTab === 'live' ? '<button class="livescore-tab-btn" onclick="switchLiveTab(\'all\')" style="margin: 10px auto; display: inline-flex;">View All Today\'s Matches</button>' : ''}
             </div>
@@ -6479,7 +7786,7 @@ function renderLiveScores() {
         html += `
             <div class="livescore-league-group">
                 <div class="livescore-league-header">
-                    <span>🏆</span>
+                    <span><i class="ph ph-trophy norra-ph" aria-hidden="true"></i></span>
                     <span>${leagueName}</span>
                     <span style="opacity: 0.6; font-size: 0.72rem; font-weight: normal; margin-left: auto;">${leagueMatches.length} matches</span>
                 </div>
@@ -6518,7 +7825,7 @@ function renderLiveScores() {
                             <div class="livescore-match-card ${isLive ? 'is-live' : ''} ${pred ? 'has-prediction is-banker' : ''}" data-event-id="${m.id}">
                                 <div class="livescore-card-top-bar">
                                     <span class="livescore-ko-badge" title="${kickoffInfo.tooltip}">
-                                        <span class="ko-icon">🕒</span> <strong>${kickoffInfo.kickoffLabel}</strong>
+                                        <span class="ko-icon"><i class="ph ph-clock norra-ph" aria-hidden="true"></i></span> <strong>${kickoffInfo.kickoffLabel}</strong>
                                     </span>
                                     ${isLive ? `<span class="livescore-live-tag"><span class="live-pulsing-dot" style="width: 5px; height: 5px;"></span> IN-PLAY</span>` : (isFinished ? `<span class="livescore-ft-tag">CONCLUDED</span>` : '')}
                                 </div>
@@ -6564,7 +7871,7 @@ function renderLiveScores() {
                                     return `
                                     <div class="livescore-prediction-badge">
                                         <div class="livescore-prediction-info">
-                                            <span class="livescore-banker-label">⚡ Norra Banker:</span>
+                                            <span class="livescore-banker-label"><i class="ph ph-lightning norra-ph" aria-hidden="true"></i> Norra Banker:</span>
                                             <span class="livescore-pred-main">${predMain}</span>
                                             <span class="livescore-pred-conf">${predConf ? `(${predConf})` : ''}</span>
                                         </div>
@@ -6600,11 +7907,180 @@ function renderLiveScores() {
 window.renderLiveScores = renderLiveScores;
 
 // =========================================================
-// MATCH DETAILS DRAWER FUNCTIONS
+// MATCH DETAILS DRAWER FUNCTIONS & SCORES ADAPTER
 // =========================================================
+function adaptScoresMatchSummary(data, fallbackEventId) {
+    if (!data) return null;
+    if (data.home && data.away && (data.timeline || data.statistics)) {
+        return data;
+    }
+    const m = data.match || data;
+    const comp = m.header?.competitions?.[0] || {};
+    const comps = comp.competitors || [];
+    const homeComp = comps.find(c => c.homeAway === 'home') || comps[0] || {};
+    const awayComp = comps.find(c => c.homeAway === 'away') || comps[1] || {};
+
+    const homeTeam = {
+        name: homeComp.team?.displayName || homeComp.team?.name || m.home?.displayName || m.home?.name || 'Home',
+        logo: homeComp.team?.logo || m.home?.logo || '',
+        score: homeComp.score !== undefined ? homeComp.score : (m.home?.score !== undefined ? m.home.score : null)
+    };
+    const awayTeam = {
+        name: awayComp.team?.displayName || awayComp.team?.name || m.away?.displayName || m.away?.name || 'Away',
+        logo: awayComp.team?.logo || m.away?.logo || '',
+        score: awayComp.score !== undefined ? awayComp.score : (m.away?.score !== undefined ? m.away.score : null)
+    };
+
+    // Timeline events
+    const rawEvents = Array.isArray(data.timeline) ? data.timeline : (Array.isArray(m.keyEvents) ? m.keyEvents : (Array.isArray(comp.details) ? comp.details : []));
+    const homeId = String(homeComp.team?.id || homeComp.id || m.home?.id || '');
+    const timeline = rawEvents.map(e => {
+        const teamId = String(e.team?.id || '');
+        const isHome = teamId ? (teamId === homeId) : Boolean(e.is_home);
+
+        // Safe extraction of type string
+        let typeVal = '';
+        if (typeof e.type === 'string') {
+            typeVal = e.type;
+        } else if (e.type && typeof e.type === 'object') {
+            typeVal = e.type.text || e.type.type || e.type.id || '';
+        } else if (e.scoringPlay) {
+            typeVal = 'Goal';
+        } else if (e.redCard) {
+            typeVal = 'Red Card';
+        } else if (e.yellowCard) {
+            typeVal = 'Yellow Card';
+        } else if (e.substitution) {
+            typeVal = 'Substitution';
+        } else {
+            typeVal = 'Event';
+        }
+
+        // Safe extraction of minute string
+        let minuteVal = '';
+        if (typeof e.minute === 'string' || typeof e.minute === 'number') {
+            minuteVal = String(e.minute);
+        } else if (e.minute && typeof e.minute === 'object') {
+            minuteVal = e.minute.displayValue || String(e.minute.value || '');
+        } else if (e.clock && typeof e.clock === 'object') {
+            minuteVal = e.clock.displayValue || String(e.clock.value || '');
+        } else if (typeof e.clock === 'string') {
+            minuteVal = e.clock;
+        }
+        if (minuteVal.includes('{') || minuteVal.includes('[object')) {
+            minuteVal = '';
+        }
+        minuteVal = minuteVal.replace(/['’]/g, '').trim();
+
+        // Safe extraction of player and assist
+        let playerVal = 'Incident';
+        if (typeof e.player === 'string' && e.player) {
+            playerVal = e.player;
+        } else if (e.athlete && typeof e.athlete === 'object') {
+            playerVal = e.athlete.displayName || e.athlete.name || 'Player';
+        } else if (typeof e.text === 'string' && e.text) {
+            playerVal = e.text;
+        }
+
+        let assistVal = '';
+        if (typeof e.assist === 'string') {
+            assistVal = e.assist;
+        } else if (e.assist && typeof e.assist === 'object') {
+            assistVal = e.assist.displayName || e.assist.name || '';
+        }
+
+        return {
+            minute: minuteVal,
+            type: typeVal,
+            player: playerVal,
+            assist: assistVal,
+            is_home: isHome,
+            penalty: Boolean(e.penalty || e.penaltyKick),
+            own_goal: Boolean(e.own_goal || e.ownGoal)
+        };
+    });
+
+    // Statistics
+    let statistics = data.statistics || [];
+    if (!statistics.length && m.boxscore?.teams) {
+        const bHome = m.boxscore.teams.find(t => t.homeAway === 'home') || m.boxscore.teams[0];
+        const bAway = m.boxscore.teams.find(t => t.homeAway === 'away') || m.boxscore.teams[1];
+        if (bHome && bAway) {
+            const hStats = {};
+            const aStats = {};
+            (bHome.statistics || []).forEach(s => hStats[s.name || s.label] = s.displayValue ?? s.value);
+            (bAway.statistics || []).forEach(s => aStats[s.name || s.label] = s.displayValue ?? s.value);
+            const statKeys = [
+                ['possessionPct', 'Possession (%)', '%'],
+                ['shotsTotal', 'Total Shots', ''],
+                ['shotsOnTarget', 'Shots on Target', ''],
+                ['wonCorners', 'Corners', ''],
+                ['foulsCommitted', 'Fouls', ''],
+                ['yellowCards', 'Yellow Cards', ''],
+                ['redCards', 'Red Cards', '']
+            ];
+            statKeys.forEach(([k, label, sfx]) => {
+                if (hStats[k] !== undefined || aStats[k] !== undefined) {
+                    const hv = hStats[k] || '0';
+                    const av = aStats[k] || '0';
+                    statistics.push({
+                        label: label,
+                        home: `${hv}${sfx}`,
+                        away: `${av}${sfx}`,
+                        home_raw: parseFloat(String(hv).replace('%', '')) || 0,
+                        away_raw: parseFloat(String(av).replace('%', '')) || 0
+                    });
+                }
+            });
+        }
+    }
+
+    // Lineups
+    let lineups = data.lineups || { home: [], away: [], home_formation: '', away_formation: '' };
+    if ((!lineups.home || !lineups.home.length) && m.rosters?.length) {
+        const rHome = m.rosters.find(r => r.homeAway === 'home') || m.rosters[0];
+        const rAway = m.rosters.find(r => r.homeAway === 'away') || m.rosters[1];
+        if (rHome) {
+            lineups.home_formation = rHome.formation || '';
+            lineups.home = (rHome.roster || []).map(p => ({
+                name: p.athlete?.displayName || p.athlete?.name || '',
+                jersey: p.jersey || '',
+                position: p.position?.abbreviation || '',
+                starter: Boolean(p.starter)
+            }));
+        }
+        if (rAway) {
+            lineups.away_formation = rAway.formation || '';
+            lineups.away = (rAway.roster || []).map(p => ({
+                name: p.athlete?.displayName || p.athlete?.name || '',
+                jersey: p.jersey || '',
+                position: p.position?.abbreviation || '',
+                starter: Boolean(p.starter)
+            }));
+        }
+    }
+
+    return {
+        status: 'success',
+        id: String(m.header?.id || data.id || fallbackEventId || ''),
+        home: homeTeam,
+        away: awayTeam,
+        status_display: m.header?.competitions?.[0]?.status?.type?.description || m.status?.description || 'Match Details',
+        venue: m.gameInfo?.venue?.fullName || m.venue?.name || '',
+        timeline: timeline,
+        statistics: statistics,
+        lineups: lineups
+    };
+}
+
 async function openMatchDrawer(eventId) {
     if (!eventId) return;
     _activeDrawerEventId = eventId;
+    _currentDrawerTab = 'stats';
+    document.querySelectorAll('.drawer-tab-btn').forEach(b => b.classList.remove('active'));
+    const sBtn = document.getElementById('drawer-tab-stats-btn');
+    if (sBtn) sBtn.classList.add('active');
+
     const overlay = document.getElementById('match-drawer-overlay');
     const headerEl = document.getElementById('drawer-header-match');
     const bodyEl = document.getElementById('drawer-body-content');
@@ -6613,7 +8089,7 @@ async function openMatchDrawer(eventId) {
     overlay.classList.remove('hidden');
     document.body.style.overflow = 'hidden';
 
-    headerEl.innerHTML = `<span style="font-size: 0.9rem; color: var(--text-muted);">Loading Match Telemetry...</span>`;
+    headerEl.innerHTML = `<span style="font-size: 0.9rem; color: var(--text-muted);">Loading Match Stats...</span>`;
     bodyEl.innerHTML = `
         <div class="livescore-loading-state" style="padding: 2rem 0;">
             <div class="livescore-spinner"></div>
@@ -6621,32 +8097,96 @@ async function openMatchDrawer(eventId) {
         </div>
     `;
 
-    try {
-        const res = await fetch(`${BACKEND_URL}/api/livescores/match/${eventId}?_t=${Date.now()}`);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const summary = await res.json();
-        _cachedDrawerSummaries[eventId] = summary;
-        renderMatchDrawer(summary);
-    } catch (err) {
-        console.error('Error loading match summary:', err);
-        bodyEl.innerHTML = `
-            <div class="livescore-empty-state">
-                <p>⚠️ Unable to load match timeline</p>
-                <button class="livescore-refresh-btn" onclick="openMatchDrawer('${eventId}')" style="margin-top: 10px;">Retry</button>
-            </div>
-        `;
+    let loaded = false;
+
+    // 1. Primary: Fetch from decoupled Norra Scores API (scores.mynorra.xyz)
+    if (typeof SCORES_API_URL !== 'undefined' && SCORES_API_URL) {
+        try {
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 6000);
+            const res = await fetch(`${SCORES_API_URL}/api/v1/football/matches/${eventId}?_t=${Date.now()}`, {
+                signal: controller.signal,
+                headers: { 
+                    'Accept': 'application/json',
+                    'x-api-key': getScoresApiKey()
+                }
+            });
+            clearTimeout(timeoutId);
+            if (res.ok) {
+                const rawSummary = await res.json();
+                const summary = adaptScoresMatchSummary(rawSummary, eventId);
+                if (summary) {
+                    _cachedDrawerSummaries[eventId] = summary;
+                    renderMatchDrawer(summary);
+                    loaded = true;
+                }
+            }
+        } catch (_) {}
+    }
+
+    // 2. Fallback: Fetch from cloud backend
+    if (!loaded) {
+        try {
+            const res = await fetch(`${BACKEND_URL}/api/livescores/match/${eventId}?_t=${Date.now()}`);
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const rawSummary = await res.json();
+            const summary = adaptScoresMatchSummary(rawSummary, eventId);
+            if (summary) {
+                _cachedDrawerSummaries[eventId] = summary;
+                renderMatchDrawer(summary);
+                loaded = true;
+            }
+        } catch (err) {
+            console.error('Error loading match summary:', err);
+            bodyEl.innerHTML = `
+                <div class="livescore-empty-state">
+                    <p><i class="ph ph-warning norra-ph" aria-hidden="true"></i> Unable to load match stats</p>
+                    <button class="livescore-refresh-btn" onclick="openMatchDrawer('${eventId}')" style="margin-top: 10px;">Retry</button>
+                </div>
+            `;
+        }
     }
 }
 window.openMatchDrawer = openMatchDrawer;
 
 async function refreshActiveMatchDrawer(eventId) {
     if (!_activeDrawerEventId || _activeDrawerEventId !== eventId) return;
+
+    // 1. Try Norra Scores API first
+    if (typeof SCORES_API_URL !== 'undefined' && SCORES_API_URL) {
+        try {
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 5000);
+            const res = await fetch(`${SCORES_API_URL}/api/v1/football/matches/${eventId}?_t=${Date.now()}`, {
+                signal: controller.signal,
+                headers: { 
+                    'Accept': 'application/json',
+                    'x-api-key': getScoresApiKey()
+                }
+            });
+            clearTimeout(timeoutId);
+            if (res.ok) {
+                const rawSummary = await res.json();
+                const summary = adaptScoresMatchSummary(rawSummary, eventId);
+                if (summary) {
+                    _cachedDrawerSummaries[eventId] = summary;
+                    renderMatchDrawer(summary);
+                    return;
+                }
+            }
+        } catch (_) {}
+    }
+
+    // 2. Fallback to backend
     try {
         const res = await fetch(`${BACKEND_URL}/api/livescores/match/${eventId}?_t=${Date.now()}`);
         if (res.ok) {
-            const summary = await res.json();
-            _cachedDrawerSummaries[eventId] = summary;
-            renderMatchDrawer(summary);
+            const rawSummary = await res.json();
+            const summary = adaptScoresMatchSummary(rawSummary, eventId);
+            if (summary) {
+                _cachedDrawerSummaries[eventId] = summary;
+                renderMatchDrawer(summary);
+            }
         }
     } catch (e) {}
 }
@@ -6666,7 +8206,9 @@ function switchDrawerTab(tab) {
     if (btn) btn.classList.add('active');
 
     if (_activeDrawerEventId && _cachedDrawerSummaries[_activeDrawerEventId]) {
-        renderDrawerTabContent(_cachedDrawerSummaries[_activeDrawerEventId]);
+        let summary = _cachedDrawerSummaries[_activeDrawerEventId];
+        summary = adaptScoresMatchSummary(summary, _activeDrawerEventId) || summary;
+        renderDrawerTabContent(summary);
     }
 }
 window.switchDrawerTab = switchDrawerTab;
@@ -6685,7 +8227,7 @@ function renderMatchDrawer(summary) {
             <div style="display: flex; align-items: center; gap: 8px;">
                 ${hLogo ? `<img src="${hLogo}" alt="" style="width: 22px; height: 22px; object-fit: contain;">` : ''}
                 <strong style="font-size: 0.95rem; color: var(--text-bright);">${hName}</strong>
-                <span style="font-family: monospace; font-size: 1.1rem; font-weight: 800; color: #fff; margin: 0 4px;">${hScore} - ${aScore}</span>
+                <span style="font-family: monospace; font-size: 1.1rem; font-weight: 800; color: var(--text-bright); margin: 0 4px;">${hScore} - ${aScore}</span>
                 <strong style="font-size: 0.95rem; color: var(--text-bright);">${aName}</strong>
                 ${aLogo ? `<img src="${aLogo}" alt="" style="width: 22px; height: 22px; object-fit: contain;">` : ''}
             </div>
@@ -6698,137 +8240,237 @@ function renderMatchDrawer(summary) {
 function renderDrawerTabContent(summary) {
     const bodyEl = document.getElementById('drawer-body-content');
     if (!bodyEl) return;
+    bodyEl.innerHTML = '';
 
-    if (_currentDrawerTab === 'timeline') {
-        const timeline = summary.timeline || [];
-        if (timeline.length === 0) {
-            bodyEl.innerHTML = `
-                <div class="livescore-empty-state">
-                    <p style="font-size: 1.5rem; margin-bottom: 6px;">⏱️</p>
-                    <p>No goals or card events recorded yet.</p>
-                </div>
-            `;
-            return;
-        }
-
-        let html = '<div class="drawer-timeline-list">';
-        timeline.forEach(ev => {
-            let icon = '⚽';
-            const lowerType = (ev.type || '').toLowerCase();
-            if (lowerType.includes('yellow')) icon = '🟨';
-            else if (lowerType.includes('red')) icon = '🟥';
-            else if (lowerType.includes('sub')) icon = '🔄';
-            else if (ev.penalty) icon = '⚽ (PEN)';
-
-            html += `
-                <div class="timeline-item ${ev.is_home ? 'home-event' : 'away-event'}">
-                    <span class="timeline-minute">${ev.minute}'</span>
-                    <span class="timeline-icon">${icon}</span>
-                    <div class="timeline-text">
-                        <strong>${ev.player}</strong>
-                        ${ev.assist ? `<div class="timeline-assist">Assist: ${ev.assist}</div>` : ''}
-                        ${ev.own_goal ? '<span style="color: #ef4444; font-size: 0.72rem;">(Own Goal)</span>' : ''}
+    try {
+        if (_currentDrawerTab === 'timeline') {
+            const timeline = Array.isArray(summary.timeline) ? summary.timeline : [];
+            if (timeline.length === 0) {
+                bodyEl.innerHTML = `
+                    <div class="livescore-empty-state">
+                        <p style="font-size: 1.5rem; margin-bottom: 6px;">⏱️</p>
+                        <p>No goals or card events recorded yet.</p>
                     </div>
-                </div>
-            `;
-        });
-        html += '</div>';
-        bodyEl.innerHTML = html;
+                `;
+                return;
+            }
 
-    } else if (_currentDrawerTab === 'stats') {
-        const stats = summary.statistics || [];
-        if (stats.length === 0) {
-            bodyEl.innerHTML = `
-                <div class="livescore-empty-state">
-                    <p style="font-size: 1.5rem; margin-bottom: 6px;">📊</p>
-                    <p>Detailed in-play statistics will appear once the match kicks off.</p>
-                </div>
-            `;
-            return;
-        }
+            let html = '<div class="drawer-timeline-list">';
+            timeline.forEach(ev => {
+                let icon = '⚽';
+                const rawType = (typeof ev.type === 'string') ? ev.type : (ev.type?.text || ev.type?.type || ev.type?.id || '');
+                const lowerType = String(rawType || '').toLowerCase();
+                if (lowerType.includes('yellow')) icon = '🟨';
+                else if (lowerType.includes('red')) icon = '🟥';
+                else if (lowerType.includes('sub')) icon = '🔄';
+                else if (ev.penalty) icon = '⚽ (PEN)';
 
-        let html = '<div class="drawer-stats-list">';
-        stats.forEach(st => {
-            const hRaw = st.home_raw || 0;
-            const aRaw = st.away_raw || 0;
-            const total = (hRaw + aRaw) || 1;
-            const hPct = Math.round((hRaw / total) * 100);
-            const aPct = 100 - hPct;
+                const rawMin = (typeof ev.minute === 'string' || typeof ev.minute === 'number') ? String(ev.minute) : '';
+                const cleanMin = (rawMin && !rawMin.includes('{') && !rawMin.includes('[object')) ? `${rawMin.replace(/['’]/g, '')}'` : '⏱️';
+                const playerDisplay = (typeof ev.player === 'string' && ev.player) ? ev.player : (ev.athlete?.displayName || 'Incident');
+                const assistDisplay = (typeof ev.assist === 'string' && ev.assist) ? ev.assist : '';
 
-            html += `
-                <div class="stat-row">
-                    <div class="stat-header">
-                        <span>${st.home}</span>
-                        <span class="stat-title">${st.label}</span>
-                        <span>${st.away}</span>
+                html += `
+                    <div class="timeline-item ${ev.is_home ? 'home-event' : 'away-event'}">
+                        <span class="timeline-minute">${cleanMin}</span>
+                        <span class="timeline-icon">${icon}</span>
+                        <div class="timeline-text">
+                            <strong>${playerDisplay}</strong>
+                            ${assistDisplay ? `<div class="timeline-assist">Assist: ${assistDisplay}</div>` : ''}
+                            ${ev.own_goal ? '<span style="color: #ef4444; font-size: 0.72rem;">(Own Goal)</span>' : ''}
+                        </div>
                     </div>
-                    <div class="stat-bar-track">
-                        <div class="stat-bar-home" style="width: ${hPct}%;"></div>
-                        <div class="stat-bar-away" style="width: ${aPct}%;"></div>
+                `;
+            });
+            html += '</div>';
+            bodyEl.innerHTML = html;
+
+        } else if (_currentDrawerTab === 'stats') {
+            const stats = Array.isArray(summary.statistics) ? summary.statistics : [];
+            if (stats.length === 0) {
+                bodyEl.innerHTML = `
+                    <div class="livescore-empty-state">
+                        <p style="font-size: 1.5rem; margin-bottom: 6px;"><i class="ph ph-chart-bar norra-ph" aria-hidden="true"></i></p>
+                        <p>Detailed in-play statistics will appear once the match kicks off.</p>
                     </div>
-                </div>
-            `;
-        });
-        html += '</div>';
-        bodyEl.innerHTML = html;
+                `;
+                return;
+            }
 
-    } else if (_currentDrawerTab === 'lineups') {
-        const lineups = summary.lineups || {};
-        const homePlayers = lineups.home || [];
-        const awayPlayers = lineups.away || [];
+            let html = '<div class="drawer-stats-list">';
+            stats.forEach(st => {
+                const hRaw = st.home_raw || 0;
+                const aRaw = st.away_raw || 0;
+                const total = (hRaw + aRaw) || 1;
+                const hPct = Math.round((hRaw / total) * 100);
+                const aPct = 100 - hPct;
 
-        if (homePlayers.length === 0 && awayPlayers.length === 0) {
-            bodyEl.innerHTML = `
-                <div class="livescore-empty-state">
-                    <p style="font-size: 1.5rem; margin-bottom: 6px;">👥</p>
-                    <p>Official starting lineups are announced approximately 45 minutes before kickoff.</p>
-                </div>
-            `;
-            return;
-        }
-
-        const renderTeamLineup = (teamName, formation, players, accentColor) => {
-            if (!players || players.length === 0) return '';
-            const starters = players.filter(p => p.starter);
-            const bench = players.filter(p => !p.starter);
-            const hasStarters = starters.length > 0;
-            const mainList = hasStarters ? starters : players;
-
-            return `
-                <div class="lineup-team-section">
-                    <div class="lineup-team-title">
-                        <span>${teamName}</span>
-                        ${formation ? `<span style="color: ${accentColor}; font-family: monospace;">${formation}</span>` : ''}
+                html += `
+                    <div class="stat-row">
+                        <div class="stat-header">
+                            <span>${st.home}</span>
+                            <span class="stat-title">${st.label}</span>
+                            <span>${st.away}</span>
+                        </div>
+                        <div class="stat-bar-track">
+                            <div class="stat-bar-home" style="width: ${hPct}%;"></div>
+                            <div class="stat-bar-away" style="width: ${aPct}%;"></div>
+                        </div>
                     </div>
-                    ${hasStarters ? '<div style="font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); font-weight: 700; margin: 8px 0 6px;">Starting XI</div>' : ''}
-                    <div class="lineup-players-grid">
-                        ${mainList.map(p => `
-                            <div class="player-chip">
-                                <span class="player-jersey">${p.jersey || '#'}</span>
-                                <span style="flex: 1; font-weight: 600;">${p.name}</span>
-                                <span class="player-pos">${p.position || 'P'}</span>
-                            </div>
-                        `).join('')}
+                `;
+            });
+            html += '</div>';
+            bodyEl.innerHTML = html;
+
+        } else if (_currentDrawerTab === 'lineups') {
+            const lineups = summary.lineups || {};
+            const homePlayers = lineups.home || [];
+            const awayPlayers = lineups.away || [];
+
+            if (homePlayers.length === 0 && awayPlayers.length === 0) {
+                bodyEl.innerHTML = `
+                    <div class="livescore-empty-state">
+                        <p style="font-size: 1.5rem; margin-bottom: 6px;">👥</p>
+                        <p>Official starting lineups are announced approximately 45 minutes before kickoff.</p>
                     </div>
-                    ${bench.length > 0 ? `
-                        <div style="font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); font-weight: 700; margin: 12px 0 6px;">Substitutes</div>
+                `;
+                return;
+            }
+
+            const renderTeamLineup = (teamName, formation, players, accentColor) => {
+                if (!players || players.length === 0) return '';
+                const starters = players.filter(p => p.starter);
+                const bench = players.filter(p => !p.starter);
+                const hasStarters = starters.length > 0;
+                const mainList = hasStarters ? starters : players;
+
+                return `
+                    <div class="lineup-team-section">
+                        <div class="lineup-team-title">
+                            <span>${teamName}</span>
+                            ${formation ? `<span style="color: ${accentColor}; font-family: monospace;">${formation}</span>` : ''}
+                        </div>
+                        ${hasStarters ? '<div style="font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); font-weight: 700; margin: 8px 0 6px;">Starting XI</div>' : ''}
                         <div class="lineup-players-grid">
-                            ${bench.map(p => `
-                                <div class="player-chip" style="opacity: 0.85;">
+                            ${mainList.map(p => `
+                                <div class="player-chip">
                                     <span class="player-jersey">${p.jersey || '#'}</span>
-                                    <span style="flex: 1; font-weight: 500;">${p.name}</span>
+                                    <span style="flex: 1; font-weight: 600;">${p.name}</span>
                                     <span class="player-pos">${p.position || 'P'}</span>
                                 </div>
                             `).join('')}
                         </div>
-                    ` : ''}
-                </div>
-            `;
-        };
+                        ${bench.length > 0 ? `
+                            <div style="font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); font-weight: 700; margin: 12px 0 6px;">Substitutes</div>
+                            <div class="lineup-players-grid">
+                                ${bench.map(p => `
+                                    <div class="player-chip" style="opacity: 0.85;">
+                                        <span class="player-jersey">${p.jersey || '#'}</span>
+                                        <span style="flex: 1; font-weight: 500;">${p.name}</span>
+                                        <span class="player-pos">${p.position || 'P'}</span>
+                                    </div>
+                                `).join('')}
+                            </div>
+                        ` : ''}
+                    </div>
+                `;
+            };
 
-        let html = '';
-        html += renderTeamLineup(summary.home?.name || 'Home', lineups.home_formation, homePlayers, 'var(--accent)');
-        html += renderTeamLineup(summary.away?.name || 'Away', lineups.away_formation, awayPlayers, '#10b981');
-        bodyEl.innerHTML = html;
+            let html = '';
+            html += renderTeamLineup(summary.home?.name || 'Home', lineups.home_formation, homePlayers, 'var(--accent)');
+            html += renderTeamLineup(summary.away?.name || 'Away', lineups.away_formation, awayPlayers, '#10b981');
+            bodyEl.innerHTML = html;
+        }
+    } catch (tabErr) {
+        console.error('Drawer tab render note:', tabErr);
+        bodyEl.innerHTML = `
+            <div class="livescore-empty-state">
+                <p><i class="ph ph-warning norra-ph" aria-hidden="true"></i> Unable to display ${ _currentDrawerTab } details.</p>
+                <button class="livescore-refresh-btn" onclick="switchDrawerTab('${_currentDrawerTab}')" style="margin-top: 10px;">Retry</button>
+            </div>
+        `;
     }
 }
+
+window._norraNewsIntelCache = window._norraNewsIntelCache || {};
+
+function _escapeNewsHtml(str) {
+    return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+async function loadMatchNewsIntel(fixtureId, homeTeam, awayTeam, event) {
+    if (event) {
+        event.stopPropagation();
+        event.preventDefault();
+    }
+    const slot = document.getElementById(`news-intel-slot-${fixtureId}`);
+    if (!slot) return;
+
+    if (slot.dataset.loaded === '1' && slot.style.display !== 'none') {
+        slot.style.display = 'none';
+        return;
+    }
+    slot.style.display = 'block';
+    if (slot.dataset.loaded === '1') return;
+
+    slot.innerHTML = `<div style="color: var(--text-muted);"><i class="ph ph-globe-hemisphere-west norra-ph" aria-hidden="true"></i> Scanning live injury, lineup &amp; manager-mood news for <strong>${_escapeNewsHtml(homeTeam)}</strong> &amp; <strong>${_escapeNewsHtml(awayTeam)}</strong>...</div>`;
+
+    const fetchTeam = async (teamName) => {
+        const key = String(teamName || '').trim().toLowerCase();
+        if (window._norraNewsIntelCache[key]) return window._norraNewsIntelCache[key];
+        const base = (typeof BACKEND_URL !== 'undefined' && BACKEND_URL) ? BACKEND_URL : 'https://i.mynorra.xyz';
+        const res = await fetch(`${base}/api/news-intel?team=${encodeURIComponent(teamName)}`, { cache: 'no-store' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const d = await res.json();
+        const intel = (d && d.intel) ? d.intel : null;
+        if (intel) window._norraNewsIntelCache[key] = intel;
+        return intel;
+    };
+
+    const renderTeamIntel = (label, intel) => {
+        if (!intel) return `<div style="color: var(--text-muted);">• ${_escapeNewsHtml(label)}: No live news telemetry available.</div>`;
+        const badges = [];
+        if (intel.injury_flag || intel.injury_crisis_score >= 2.0) {
+            badges.push(`<span class="norra-pill norra-pill-compact norra-pill-red"><i class="ph ph-first-aid norra-ph" aria-hidden="true"></i> Injury ${intel.injury_crisis_score}/10</span>`);
+        }
+        if (intel.crisis_flag || intel.management_mood_score <= -2.0) {
+            badges.push(`<span class="norra-pill norra-pill-compact norra-pill-amber"><i class="ph ph-warning norra-ph" aria-hidden="true"></i> Mood ${intel.management_mood_score}</span>`);
+        }
+        if (intel.rotation_flag) {
+            badges.push(`<span class="norra-pill norra-pill-compact norra-pill-purple"><i class="ph ph-arrows-clockwise norra-ph" aria-hidden="true"></i> Rotation Risk</span>`);
+        }
+        if (!badges.length) {
+            badges.push(`<span class="norra-pill norra-pill-compact norra-pill-emerald"><i class="ph ph-check-circle norra-ph" aria-hidden="true"></i> Clean Squad (${intel.articles_scanned || 0} scanned)</span>`);
+        }
+        const sigHtml = (intel.top_signals || []).slice(0, 2).map(s =>
+            `<div class="live-news-sig-line"><strong>[${_escapeNewsHtml(s.tag)}]</strong> ${_escapeNewsHtml(s.headline)} <span class="live-news-sig-src">(${_escapeNewsHtml(s.source)})</span></div>`
+        ).join('');
+        return `<div style="margin-bottom:6px;">
+            <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
+                <strong class="live-news-team-name">${_escapeNewsHtml(label)}</strong>
+                ${badges.join(' ')}
+            </div>
+            ${sigHtml}
+        </div>`;
+    };
+
+    try {
+        const [hIntel, aIntel] = await Promise.all([
+            fetchTeam(homeTeam).catch(() => null),
+            fetchTeam(awayTeam).catch(() => null)
+        ]);
+        slot.innerHTML = `
+            <div class="live-news-hdr"><i class="ph ph-newspaper norra-ph" aria-hidden="true"></i> Live Squad Health &amp; News Intelligence</div>
+            ${renderTeamIntel(homeTeam, hIntel)}
+            ${renderTeamIntel(awayTeam, aIntel)}
+        `;
+        slot.dataset.loaded = '1';
+    } catch (err) {
+        slot.innerHTML = `<div class="live-news-err"><i class="ph ph-warning norra-ph" aria-hidden="true"></i> Could not load live squad news right now.</div>`;
+    }
+}
+window.loadMatchNewsIntel = loadMatchNewsIntel;
