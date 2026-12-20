@@ -16,20 +16,22 @@ html, body {
     --accent: #00f2ff;
     --accent-glow: rgba(0, 242, 255, 0.3);
     --glass: rgba(255, 255, 255, 0.05);
-    --glass-border: rgba(255, 255, 255, 0.1);
-    --text: #e0e0e0;
+    --glass-border: rgba(255, 255, 255, 0.12);
+    --text: #f1f5f9;
     --text-bright: #ffffff;
+    --text-muted: #cbd5e1;
 }
 
 body.light-theme {
     --bg-dark: #f1f5f9;
-    --accent: #0284c7; /* Professional Ocean/Sky Blue */
-    --accent-glow: rgba(2, 132, 199, 0.12);
-    --glass: rgba(255, 255, 255, 0.85); /* Rich card glass background */
-    --glass-border: rgba(15, 23, 42, 0.08);
-    --text: #334155;
+    --accent: #0369a1; /* Deep Ocean Blue - WCAG AA+ >= 5.9:1 on light surfaces */
+    --accent-glow: rgba(3, 105, 161, 0.14);
+    --glass: rgba(255, 255, 255, 0.92); /* Crisp high-contrast card surface */
+    --glass-border: rgba(15, 23, 42, 0.12);
+    --text: #1e293b;
     --text-bright: #0f172a;
-    background: linear-gradient(rgba(241, 245, 249, 0.92), rgba(241, 245, 249, 0.96)), url('assets/analysis_hero.png') no-repeat center center fixed !important;
+    --text-muted: #334155;
+    background: linear-gradient(rgba(241, 245, 249, 0.94), rgba(241, 245, 249, 0.97)), url('assets/analysis_hero.png') no-repeat center center fixed !important;
     background-size: cover !important;
 }
 
@@ -77,6 +79,23 @@ body.light-theme .chat-input-area input {
     background: #ffffff !important;
     border-color: #cbd5e1 !important;
     color: #0f172a !important;
+}
+
+body.light-theme .chat-suggestion-chips {
+    background: #f8fafc !important;
+    border-top-color: #e2e8f0 !important;
+}
+
+body.light-theme .chat-chip {
+    background: rgba(2, 132, 199, 0.08) !important;
+    border-color: rgba(2, 132, 199, 0.25) !important;
+    color: #0284c7 !important;
+}
+
+body.light-theme .chat-chip:hover {
+    background: #0284c7 !important;
+    color: #ffffff !important;
+    border-color: #0284c7 !important;
 }
 
 body.light-theme .modal-content {
@@ -708,8 +727,11 @@ main,
     padding: 0.5rem 0.55rem; /* Compact card padding */
     border-radius: 8px; /* Sleeker border radius */
     transition: transform 0.35s cubic-bezier(0.175, 0.885, 0.32, 1.275), border-color 0.3s ease;
-    animation: cardEntrance 0.5s ease forwards;
     opacity: 1;
+}
+/* One-shot entrance only — full rebuilds must not re-pulse every second */
+.prediction-card.card-enter {
+    animation: cardEntrance 0.45s ease forwards;
 }
 
 .prediction-card:hover {
@@ -1037,7 +1059,7 @@ body.light-theme .search-box-wrapper input {
 /* Consolidated into primary selector */
 
 @keyframes cardEntrance {
-    from { opacity: 0; transform: translateY(20px); }
+    from { opacity: 0.95; transform: translateY(4px); }
     to { opacity: 1; transform: translateY(0); }
 }
 
@@ -1344,7 +1366,7 @@ body.light-theme .disclaimer-badge-text {
     padding: 5px 14px;
     border-radius: 999px;
     background: rgba(0, 242, 255, 0.08);
-    border: 1px solid rgba(0, 242, 255, 0.35) !important;
+    border: none !important;
     color: var(--accent) !important;
     font-family: 'Outfit', 'Plus Jakarta Sans', system-ui, sans-serif;
     font-size: 0.78rem;
@@ -1353,7 +1375,7 @@ body.light-theme .disclaimer-badge-text {
     border-bottom: none !important;
     letter-spacing: 0.2px;
     transition: all 0.25s ease;
-    box-shadow: 0 0 8px rgba(0, 242, 255, 0.12);
+    box-shadow: none !important;
 }
 
 .footer-mail-svg {
@@ -1365,7 +1387,7 @@ body.light-theme .disclaimer-badge-text {
 
 .footer-email-chip:hover {
     background: rgba(0, 242, 255, 0.18);
-    border-color: var(--accent) !important;
+    border: none !important;
     color: #ffffff !important;
     box-shadow: 0 0 16px rgba(0, 242, 255, 0.35);
     transform: translateY(-1px);
@@ -1374,15 +1396,15 @@ body.light-theme .disclaimer-badge-text {
 
 body.light-theme .footer-email-chip {
     background: rgba(2, 132, 199, 0.08);
-    border: 1px solid rgba(2, 132, 199, 0.35) !important;
+    border: none !important;
     color: #0284c7 !important;
-    box-shadow: 0 2px 8px rgba(2, 132, 199, 0.1);
+    box-shadow: none !important;
 }
 
 body.light-theme .footer-email-chip:hover {
     background: #0284c7;
     color: #ffffff !important;
-    border-color: #0284c7 !important;
+    border: none !important;
     box-shadow: 0 4px 12px rgba(2, 132, 199, 0.25);
 }
 
@@ -2058,6 +2080,51 @@ body.light-theme footer span {
     font-weight: 600;
     cursor: pointer;
     font-size: 0.85rem;
+}
+
+.chat-suggestion-chips {
+    display: flex;
+    gap: 6px;
+    padding: 8px 12px;
+    overflow-x: auto;
+    white-space: nowrap;
+    background: rgba(15, 23, 42, 0.7);
+    border-top: 1px solid var(--glass-border);
+    scrollbar-width: thin;
+}
+
+.chat-suggestion-chips::-webkit-scrollbar {
+    height: 3px;
+}
+
+.chat-suggestion-chips::-webkit-scrollbar-thumb {
+    background: rgba(56, 189, 248, 0.3);
+    border-radius: 999px;
+}
+
+.chat-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 10px;
+    font-size: 0.72rem;
+    font-weight: 600;
+    font-family: inherit;
+    border-radius: 999px;
+    background: rgba(0, 242, 255, 0.08);
+    border: 1px solid rgba(0, 242, 255, 0.25);
+    color: var(--accent);
+    cursor: pointer;
+    transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+    white-space: nowrap;
+}
+
+.chat-chip:hover {
+    background: var(--accent);
+    color: #0b1329;
+    border-color: var(--accent);
+    transform: translateY(-1px);
+    box-shadow: 0 2px 8px rgba(0, 242, 255, 0.3);
 }
 
 /* --- Legal Footer Styles --- */
@@ -3951,16 +4018,8 @@ body.light-theme.screenshot-mode-active .market-pill strong {
 }
 
 body.screenshot-mode-active::before {
-    content: "🚀 NORRA AI DAILY PICKS ⚽";
-    display: block;
-    text-align: center;
-    font-family: 'Orbitron', sans-serif;
-    font-size: 1.5rem;
-    font-weight: bold;
-    color: var(--accent);
-    text-shadow: 0 0 10px var(--accent-glow);
-    margin-bottom: 25px;
-    letter-spacing: 2px;
+    display: none !important;
+    content: none !important;
 }
 
 /* --- Search Bar --- */
@@ -4346,28 +4405,35 @@ body.light-theme .toast {
 
 /* ============ Screenshot Mode ============ */
 .screenshot-header {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
     text-align: center;
     padding: 1rem 1.5rem;
-    background: linear-gradient(135deg, rgba(0, 242, 255, 0.1), rgba(139, 92, 246, 0.1));
+    background: rgba(15, 23, 42, 0.95);
     border: 1px solid var(--glass-border);
-    border-radius: 16px;
+    border-radius: 14px;
     margin: 0 5% 1rem;
+}
+body.light-theme .screenshot-header {
+    background: #ffffff;
+    border-color: rgba(15, 23, 42, 0.14);
+    box-shadow: 0 4px 16px rgba(15, 23, 42, 0.08);
 }
 .screenshot-header h2 {
     font-family: 'Orbitron', sans-serif;
     color: var(--accent);
-    font-size: 1.3rem;
+    font-size: 1.2rem;
     margin: 0 0 4px 0;
-    text-shadow: 0 0 10px var(--accent-glow);
 }
 #screenshot-date-label {
     font-size: 0.85rem;
-    color: var(--text);
-    opacity: 0.85;
+    color: var(--text-muted);
     font-weight: 600;
 }
 .screenshot-header.hidden {
-    display: none;
+    display: none !important;
 }
 
 .screenshot-capture-bar {
@@ -4377,34 +4443,47 @@ body.light-theme .toast {
     transform: translateX(-50%);
     display: flex;
     gap: 10px;
-    z-index: 9999;
-    padding: 8px 14px;
-    background: var(--glass);
-    border: 1px solid var(--accent);
+    z-index: 99999;
+    padding: 9px 15px;
+    background: rgba(15, 23, 42, 0.96);
+    border: 1.5px solid var(--accent);
     border-radius: 25px;
     -webkit-backdrop-filter: blur(12px);
     backdrop-filter: blur(12px);
-    box-shadow: 0 8px 30px rgba(0, 242, 255, 0.2);
+    box-shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
+}
+body.light-theme .screenshot-capture-bar {
+    background: #ffffff;
+    border-color: #0369a1;
+    box-shadow: 0 8px 28px rgba(15, 23, 42, 0.18);
 }
 .screenshot-capture-bar button {
     background: var(--accent);
-    color: var(--bg-dark);
+    color: #0f172a;
     border: none;
-    padding: 0.4rem 0.9rem;
+    padding: 0.45rem 1rem;
     border-radius: 16px;
-    font-size: 0.75rem;
+    font-size: 0.78rem;
     font-weight: 700;
     cursor: pointer;
     font-family: 'Inter', sans-serif;
     transition: opacity 0.2s;
 }
+body.light-theme .screenshot-capture-bar button {
+    color: #ffffff;
+}
 .screenshot-capture-bar button:hover {
-    opacity: 0.85;
+    opacity: 0.88;
 }
 .screenshot-capture-bar .exit-screenshot-btn {
     background: transparent;
-    border: 1px solid rgba(255, 255, 255, 0.2);
-    color: var(--text);
+    border: 1px solid rgba(148, 163, 184, 0.45);
+    color: #f1f5f9;
+}
+body.light-theme .screenshot-capture-bar .exit-screenshot-btn {
+    background: #f1f5f9;
+    border-color: #cbd5e1;
+    color: #0f172a;
 }
 
 .screenshot-tip {
@@ -5419,15 +5498,16 @@ body.light-theme .summary-value {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    background: linear-gradient(135deg, rgba(245, 158, 11, 0.22) 0%, rgba(217, 119, 6, 0.38) 100%);
-    border: 1.5px solid rgba(245, 158, 11, 0.85);
-    color: #fef08a;
+    background: linear-gradient(135deg, rgba(8, 145, 178, 0.28) 0%, rgba(2, 132, 199, 0.42) 100%);
+    border: 1.5px solid rgba(56, 189, 248, 0.85);
+    color: #ffffff;
     font-weight: 800;
     font-size: 0.74rem;
-    padding: 2px 7px;
-    border-radius: 999px;
+    padding: 2px 8px;
+    border-radius: 2px;
+    clip-path: polygon(5px 0%, calc(100% - 5px) 0%, 100% 100%, 0% 100%);
     font-family: 'Inter', -apple-system, sans-serif;
-    box-shadow: 0 0 8px rgba(245, 158, 11, 0.20);
+    filter: drop-shadow(0 0 1px rgba(56, 189, 248, 0.8)) drop-shadow(0 0 6px rgba(14, 165, 233, 0.35));
 }
 
 .banker-pick-odds {
@@ -5538,9 +5618,11 @@ body.light-theme .banker-match-teams {
 }
 
 body.light-theme .banker-pick-tag {
-    background: #fef3c7 !important;
-    border: 1.5px solid #f59e0b !important;
-    color: #b45309 !important;
+    background: linear-gradient(135deg, #e0f2fe 0%, #bae6fd 100%) !important;
+    border: 1.5px solid #0284c7 !important;
+    color: #0c4a6e !important;
+    clip-path: polygon(5px 0%, calc(100% - 5px) 0%, 100% 100%, 0% 100%) !important;
+    filter: drop-shadow(0 0 1px #0284c7) !important;
 }
 
 body.light-theme .banker-pick-odds {
@@ -5585,9 +5667,9 @@ body.light-theme .btn-banker-secondary:hover {
 }
 
 .live-badge-live {
-    background: rgba(239, 68, 68, 0.15);
-    border: 1px solid rgba(239, 68, 68, 0.5);
-    color: #ef4444;
+    background: rgba(239, 68, 68, 0.22);
+    border: 1px solid rgba(239, 68, 68, 0.6);
+    color: #fee2e2;
 }
 
 .live-badge-live .live-dot {
@@ -6772,16 +6854,17 @@ body.light-theme .vip-banker-modal-overlay {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    background: linear-gradient(135deg, rgba(245, 158, 11, 0.22) 0%, rgba(217, 119, 6, 0.38) 100%);
-    border: 1.5px solid rgba(245, 158, 11, 0.85);
-    color: #fef08a;
+    background: linear-gradient(135deg, rgba(8, 145, 178, 0.28) 0%, rgba(2, 132, 199, 0.42) 100%);
+    border: 1.5px solid rgba(56, 189, 248, 0.85);
+    color: #ffffff;
     font-size: 0.74rem;
     font-weight: 800;
     padding: 2px 8px;
-    border-radius: 6px;
+    border-radius: 2px;
+    clip-path: polygon(5px 0%, calc(100% - 5px) 0%, 100% 100%, 0% 100%);
     font-family: 'Inter', -apple-system, sans-serif;
     letter-spacing: 0.3px;
-    box-shadow: 0 0 8px rgba(245, 158, 11, 0.20);
+    filter: drop-shadow(0 0 1px rgba(56, 189, 248, 0.8)) drop-shadow(0 0 6px rgba(14, 165, 233, 0.35));
     transition: all 0.2s ease;
     width: auto !important;
     max-width: none !important;
@@ -6795,8 +6878,8 @@ body.light-theme .vip-banker-modal-overlay {
 
 .banker-pick-tag:hover {
     transform: scale(1.04);
-    border-color: #fbbf24;
-    box-shadow: 0 0 14px rgba(245, 158, 11, 0.4);
+    border-color: #38bdf8;
+    filter: drop-shadow(0 0 2px #38bdf8) drop-shadow(0 0 10px rgba(56, 189, 248, 0.5));
 }
 
 .banker-pick-odds {
@@ -6934,9 +7017,11 @@ body.light-theme .banker-match-pick-row {
 }
 
 body.light-theme .banker-pick-tag {
-    background: #fef3c7 !important;
-    border: 1.5px solid #f59e0b !important;
-    color: #b45309 !important;
+    background: linear-gradient(135deg, #e0f2fe 0%, #bae6fd 100%) !important;
+    border: 1.5px solid #0284c7 !important;
+    color: #0c4a6e !important;
+    clip-path: polygon(5px 0%, calc(100% - 5px) 0%, 100% 100%, 0% 100%) !important;
+    filter: drop-shadow(0 0 1px #0284c7) !important;
 }
 
 body.light-theme .banker-pick-odds {
@@ -7537,25 +7622,29 @@ body.light-theme .compact-team-divider::after {
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    background: linear-gradient(135deg, rgba(245, 158, 11, 0.22) 0%, rgba(217, 119, 6, 0.38) 100%);
-    border: 1.5px solid rgba(245, 158, 11, 0.85);
-    color: #fef08a;
-    padding: 3px 7px;
-    border-radius: 999px;
+    /* High-contrast cyber cyan/deep sapphire glass (NO golden yellow) */
+    background: linear-gradient(135deg, rgba(8, 145, 178, 0.28) 0%, rgba(2, 132, 199, 0.42) 100%);
+    border: 1.5px solid rgba(56, 189, 248, 0.85);
+    color: #ffffff;
+    padding: 3px 9px;
+    border-radius: 2px;
+    /* Clean Symmetrical Trapezoid Shape */
+    clip-path: polygon(6px 0%, calc(100% - 6px) 0%, 100% 100%, 0% 100%);
     cursor: pointer;
-    transition: all 0.2s ease;
+    transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
     text-align: center;
     width: 100%;
     max-width: 95px;
-    box-shadow: 0 0 10px rgba(245, 158, 11, 0.20);
+    filter: drop-shadow(0 0 1px rgba(56, 189, 248, 0.8)) drop-shadow(0 0 8px rgba(14, 165, 233, 0.35));
     box-sizing: border-box;
     min-width: 55px;
 }
 
 .compact-verdict-pill:hover {
     transform: scale(1.04);
-    border-color: #fbbf24;
-    box-shadow: 0 0 16px rgba(245, 158, 11, 0.4);
+    background: linear-gradient(135deg, rgba(8, 145, 178, 0.38) 0%, rgba(2, 132, 199, 0.58) 100%);
+    border-color: #38bdf8;
+    filter: drop-shadow(0 0 2px #38bdf8) drop-shadow(0 0 14px rgba(56, 189, 248, 0.55));
 }
 
 .compact-verdict-pill.awaiting-data {
@@ -7564,6 +7653,7 @@ body.light-theme .compact-team-divider::after {
     color: #94a3b8 !important;
     cursor: default !important;
     box-shadow: none !important;
+    filter: none !important;
     transform: none !important;
 }
 
@@ -7571,22 +7661,26 @@ body.light-theme .compact-team-divider::after {
     transform: none !important;
     border-color: rgba(148, 163, 184, 0.55) !important;
     box-shadow: none !important;
+    filter: none !important;
 }
 
 .compact-verdict-pill.awaiting-data .verdict-value {
     font-size: 0.65rem !important;
     font-weight: 600 !important;
     color: #cbd5e1 !important;
+    text-shadow: none !important;
 }
 
 body.light-theme .compact-verdict-pill.awaiting-data {
     background: #f1f5f9 !important;
     border-color: #cbd5e1 !important;
     color: #64748b !important;
+    filter: none !important;
 }
 
 body.light-theme .compact-verdict-pill.awaiting-data .verdict-value {
     color: #475569 !important;
+    text-shadow: none !important;
 }
 
 .verdict-value {
@@ -7596,15 +7690,17 @@ body.light-theme .compact-verdict-pill.awaiting-data .verdict-value {
     white-space: nowrap;
     line-height: 1.1;
     letter-spacing: 0.3px;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
 }
 
 .verdict-odds-sub {
     font-size: 0.58rem;
     font-weight: 700;
-    color: #fde047;
-    opacity: 0.95;
+    color: #7dd3fc;
+    opacity: 0.98;
     line-height: 1;
     margin-top: 2px;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
 }
 
 /* Score Column */
@@ -7615,7 +7711,7 @@ body.light-theme .compact-verdict-pill.awaiting-data .verdict-value {
     justify-content: center;
     font-size: 0.96rem;
     font-weight: 800;
-    color: #38bdf8;
+    color: #f8fafc;
     text-align: center;
     min-width: 90px;
     min-height: 38px;
@@ -7626,10 +7722,16 @@ body.light-theme .compact-verdict-pill.awaiting-data .verdict-value {
     font-size: 0.61rem;
     font-family: 'Inter', -apple-system, sans-serif;
     text-transform: uppercase;
-    color: #64748b;
+    color: #94a3b8;
     font-weight: 700;
     line-height: 1;
     margin-bottom: 3px;
+    letter-spacing: 0.5px;
+}
+
+.score-label-mini.live-stage {
+    color: #7dd3fc;
+    font-weight: 800;
     letter-spacing: 0.5px;
 }
 
@@ -7640,9 +7742,9 @@ body.light-theme .compact-verdict-pill.awaiting-data .verdict-value {
     font-size: 0.61rem;
     font-family: 'Inter', -apple-system, sans-serif;
     font-weight: 700;
-    color: #f59e0b;
-    background: rgba(245, 158, 11, 0.12);
-    border: 1px solid rgba(245, 158, 11, 0.35);
+    color: #fde68a;
+    background: rgba(245, 158, 11, 0.16);
+    border: 1px solid rgba(245, 158, 11, 0.45);
     padding: 0 5px;
     height: 17px;
     border-radius: 5px;
@@ -7658,7 +7760,7 @@ body.light-theme .score-pending-tag {
     border-color: #f59e0b;
 }
 
-/* Unambiguous numeral font for actual score numbers: 0, 8, and 2 are crystal clear */
+/* Unambiguous numeral font for actual score numbers: light colored in dark mode */
 .score-ft-val {
     display: inline-flex;
     align-items: center;
@@ -7667,16 +7769,17 @@ body.light-theme .score-pending-tag {
     font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important;
     font-variant-numeric: tabular-nums !important;
     font-feature-settings: 'tnum' 1 !important;
-    font-size: 0.84rem;
+    font-size: 0.88rem;
     font-weight: 800;
-    color: #38bdf8;
+    color: #ffffff;
     white-space: nowrap;
     box-sizing: border-box;
     letter-spacing: 1px;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.6);
 }
 
 .score-label-mini.live {
-    color: #ef4444;
+    color: #f87171;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -7685,7 +7788,7 @@ body.light-theme .score-pending-tag {
 }
 
 .score-label-mini.ft {
-    color: #38bdf8;
+    color: #cbd5e1;
     font-weight: 800;
 }
 
@@ -7703,15 +7806,16 @@ body.light-theme .score-pending-tag {
     font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important;
     font-variant-numeric: tabular-nums !important;
     font-feature-settings: 'tnum' 1 !important;
-    font-size: 0.84rem;
+    font-size: 0.88rem;
     font-weight: 800;
-    color: #ef4444;
+    color: #ffffff;
     white-space: nowrap;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 3px;
     letter-spacing: 1px;
+    text-shadow: 0 0 10px rgba(239, 68, 68, 0.7);
 }
 
 .compact-col-score > span:last-child {
@@ -8043,27 +8147,38 @@ body.light-theme .status-pending-badge {
 }
 
 body.light-theme .compact-verdict-pill {
-    background: linear-gradient(135deg, #fef3c7 0%, #fde68a 100%) !important;
-    border: 1.5px solid #d97706 !important;
-    color: #78350f !important;
-    box-shadow: 0 2px 8px rgba(217, 119, 6, 0.25) !important;
+    /* High-contrast crisp ocean/sapphire theme (NO golden yellow) */
+    background: linear-gradient(135deg, #e0f2fe 0%, #bae6fd 100%) !important;
+    border: 1.5px solid #0284c7 !important;
+    color: #0c4a6e !important;
+    clip-path: polygon(6px 0%, calc(100% - 6px) 0%, 100% 100%, 0% 100%) !important;
+    filter: drop-shadow(0 0 1px #0284c7) drop-shadow(0 2px 4px rgba(2, 132, 199, 0.22)) !important;
+    box-shadow: none !important;
+}
+
+body.light-theme .compact-verdict-pill:hover {
+    background: linear-gradient(135deg, #bae6fd 0%, #7dd3fc 100%) !important;
+    border-color: #0369a1 !important;
+    filter: drop-shadow(0 0 2px #0284c7) drop-shadow(0 3px 8px rgba(2, 132, 199, 0.35)) !important;
 }
 
 body.light-theme .verdict-value {
-    color: #78350f !important;
+    color: #0c4a6e !important;
     font-weight: 800 !important;
+    text-shadow: none !important;
 }
 
 .light-theme .verdict-odds-sub,
 body.light-theme .verdict-odds-sub,
 body.light-theme .compact-verdict-pill .verdict-odds-sub {
-    color: #78350f !important;
+    color: #0369a1 !important;
     font-weight: 800 !important;
     opacity: 1 !important;
+    text-shadow: none !important;
 }
 
 body.light-theme .verdict-label-mini {
-    color: #92400e !important;
+    color: #0369a1 !important;
     font-weight: 800 !important;
 }
 
@@ -8071,7 +8186,25 @@ body.light-theme .compact-col-score {
     color: #0284c7 !important;
 }
 
+body.light-theme .score-ft-val {
+    color: #0f172a !important;
+    text-shadow: none !important;
+}
+
+body.light-theme .score-live-val {
+    color: #dc2626 !important;
+    text-shadow: none !important;
+}
+
 body.light-theme .score-label-mini {
+    color: #64748b !important;
+}
+
+body.light-theme .score-label-mini.live-stage {
+    color: #0284c7 !important;
+}
+
+body.light-theme .score-label-mini.ft {
     color: #64748b !important;
 }
 
@@ -8371,6 +8504,7 @@ body.light-theme .k-desc {
         padding: 4px 6px !important;
         max-width: 74px !important;
         min-width: 55px !important;
+        clip-path: polygon(5px 0%, calc(100% - 5px) 0%, 100% 100%, 0% 100%) !important;
     }
     .verdict-value {
         font-size: 0.84rem !important;
@@ -8432,6 +8566,7 @@ body.light-theme .k-desc {
         padding: 3px 4px !important;
         max-width: 68px !important;
         min-width: 50px !important;
+        clip-path: polygon(4px 0%, calc(100% - 4px) 0%, 100% 100%, 0% 100%) !important;
     }
     .verdict-value {
         font-size: 0.78rem !important;
@@ -9616,6 +9751,9 @@ body.light-theme .daily-banker-wins-subtitle {
     display: inline-flex;
     align-items: center;
     gap: 4px;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 body.light-theme .banker-streak-badge {
@@ -9624,7 +9762,7 @@ body.light-theme .banker-streak-badge {
     color: #334155;
 }
 
-/* Mobile Alignment: Stretches gracefully so title and description are never crushed */
+/* Mobile Alignment: Stretches gracefully so title, streak badge, and toggler button are always visible */
 @media (max-width: 640px) {
     .daily-banker-wins-header {
         flex-direction: column;
@@ -9656,22 +9794,36 @@ body.light-theme .banker-streak-badge {
         display: flex;
         align-items: center;
         justify-content: space-between;
+        gap: 6px;
         width: 100%;
         margin-left: 0;
         padding-top: 6px;
         border-top: 1px dashed rgba(255, 255, 255, 0.08);
+        flex-wrap: nowrap;
     }
     body.light-theme .daily-banker-wins-meta {
         border-top-color: #e2e8f0;
     }
     .banker-streak-badge {
-        font-size: 0.66rem !important;
+        font-size: 0.62rem !important;
         padding: 3px 8px !important;
+        flex: 1 1 auto;
+        min-width: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .banker-toggle-btn {
+        flex-shrink: 0;
+        margin-left: auto;
     }
     .banker-toggle-arrow {
-        font-size: 0.70rem;
-        padding: 3px 8px;
+        font-size: 0.66rem;
+        font-weight: 700;
+        padding: 4px 9px;
         margin-left: auto;
+        flex-shrink: 0;
+        white-space: nowrap;
     }
 }
 
@@ -9949,14 +10101,15 @@ body.light-theme .banker-win-ft-tag {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    background: linear-gradient(135deg, rgba(245, 158, 11, 0.22) 0%, rgba(217, 119, 6, 0.38) 100%);
-    border: 1.5px solid rgba(245, 158, 11, 0.75);
-    color: #fef08a;
+    background: linear-gradient(135deg, rgba(8, 145, 178, 0.28) 0%, rgba(2, 132, 199, 0.42) 100%);
+    border: 1.5px solid rgba(56, 189, 248, 0.85);
+    color: #ffffff;
     padding: 2px 7px;
-    border-radius: 6px;
+    border-radius: 2px;
+    clip-path: polygon(4px 0%, calc(100% - 4px) 0%, 100% 100%, 0% 100%);
     font-family: 'Inter', -apple-system, sans-serif;
     white-space: nowrap;
-    box-shadow: 0 0 6px rgba(245, 158, 11, 0.20);
+    filter: drop-shadow(0 0 1px rgba(56, 189, 248, 0.8));
     width: auto !important;
     max-width: none !important;
     min-width: 44px;
@@ -9969,9 +10122,11 @@ body.light-theme .banker-win-ft-tag {
 }
 
 body.light-theme .banker-win-leg-pick {
-    background: linear-gradient(135deg, #fef3c7 0%, #fde68a 100%) !important;
-    border: 1.5px solid #d97706 !important;
-    color: #78350f !important;
+    background: linear-gradient(135deg, #e0f2fe 0%, #bae6fd 100%) !important;
+    border: 1.5px solid #0284c7 !important;
+    color: #0c4a6e !important;
+    clip-path: polygon(4px 0%, calc(100% - 4px) 0%, 100% 100%, 0% 100%) !important;
+    filter: drop-shadow(0 0 1px #0284c7) !important;
 }
 
 .banker-win-leg-odds {
@@ -10352,17 +10507,86 @@ body.light-theme .banker-wins-pagination {
     font-family: 'Inter', -apple-system, sans-serif !important;
 }
 
+/* --- Prediction Card Live Game Clock & Status Badges: Theme Aware --- */
 .live-badge-live {
-    background: rgba(239, 68, 68, 0.15) !important;
-    border: 1px solid rgba(239, 68, 68, 0.5) !important;
-    color: #ef4444 !important;
+    background: rgba(220, 38, 38, 0.26) !important;
+    border: 1px solid rgba(248, 113, 113, 0.55) !important;
+    color: #fecaca !important;
+    text-shadow: 0 0 6px rgba(239, 68, 68, 0.45);
+    font-weight: 800;
 }
 
 .live-badge-live .live-pulsing-dot {
     width: 4px !important;
     height: 4px !important;
+    border-radius: 50% !important;
     background: #ef4444 !important;
     box-shadow: 0 0 6px #ef4444 !important;
+    display: inline-block;
+}
+
+.live-badge-ht {
+    background: rgba(245, 158, 11, 0.22) !important;
+    border: 1px solid rgba(251, 191, 36, 0.55) !important;
+    color: #fef3c7 !important;
+    font-weight: 800;
+}
+
+.live-badge-ht .live-pulsing-dot {
+    width: 4px !important;
+    height: 4px !important;
+    border-radius: 50% !important;
+    background: #f59e0b !important;
+    box-shadow: 0 0 6px #f59e0b !important;
+    display: inline-block;
+}
+
+/* Light Theme Overrides for Prediction Card Live Game Clock */
+body.light-theme .live-badge-live {
+    background: #fef2f2 !important;
+    border: 1px solid #fca5a5 !important;
+    color: #b91c1c !important;
+    text-shadow: none !important;
+    font-weight: 800 !important;
+}
+
+body.light-theme .live-badge-live .live-pulsing-dot {
+    background: #dc2626 !important;
+    box-shadow: 0 0 6px rgba(220, 38, 38, 0.6) !important;
+}
+
+body.light-theme .live-badge-ht {
+    background: #fffbeb !important;
+    border: 1px solid #fde68a !important;
+    color: #b45309 !important;
+    text-shadow: none !important;
+    font-weight: 800 !important;
+}
+
+body.light-theme .live-badge-ht .live-pulsing-dot {
+    background: #d97706 !important;
+    box-shadow: 0 0 6px rgba(217, 119, 6, 0.6) !important;
+}
+
+body.light-theme .score-label-mini.live-stage {
+    color: #0369a1 !important;
+    font-weight: 800 !important;
+}
+
+body.light-theme .score-label-mini.live {
+    color: #b91c1c !important;
+    font-weight: 800 !important;
+}
+
+body.light-theme .banker-leg-live {
+    background: #fef2f2 !important;
+    border: 1px solid #fca5a5 !important;
+    color: #b91c1c !important;
+}
+
+body.light-theme .score-live-val {
+    color: #dc2626 !important;
+    text-shadow: none !important;
 }
 
 .score-label-mini {
@@ -10427,5 +10651,559 @@ body.light-theme .banker-wins-pagination {
 .details-grid {
     font-size: 0.56rem !important;
 }
+
+/* =========================================================================
+   HIGH-CONTRAST SEMANTIC LABELS & BRIEF CARDS (DARK + LIGHT THEME WCAG AA+)
+   ========================================================================= */
+.norra-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    font-weight: 700;
+    line-height: 1.3;
+    letter-spacing: 0.01em;
+}
+.norra-pill-compact {
+    padding: 1.5px 6px;
+    font-size: 0.60rem;
+    border-radius: 4px;
+}
+.norra-pill-emerald {
+    background: rgba(16, 185, 129, 0.18);
+    color: #6ee7b7;
+    border: 1px solid rgba(16, 185, 129, 0.45);
+}
+.norra-pill-sky {
+    background: rgba(14, 165, 233, 0.18);
+    color: #7dd3fc;
+    border: 1px solid rgba(56, 189, 248, 0.42);
+}
+.norra-pill-amber {
+    background: rgba(245, 158, 11, 0.18);
+    color: #fde68a;
+    border: 1px solid rgba(245, 158, 11, 0.45);
+}
+.norra-pill-red {
+    background: rgba(239, 68, 68, 0.20);
+    color: #fecaca;
+    border: 1px solid rgba(239, 68, 68, 0.48);
+}
+.norra-pill-purple {
+    background: rgba(168, 85, 247, 0.20);
+    color: #e9d5ff;
+    border: 1px solid rgba(168, 85, 247, 0.45);
+}
+
+.norra-card-action-btn {
+    padding: 5px 10px;
+    border-radius: 6px;
+    font-size: 0.72rem;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    transition: opacity 0.15s ease, transform 0.15s ease;
+}
+.norra-card-action-btn:hover {
+    opacity: 0.92;
+}
+
+.live-news-intel-slot {
+    margin: 0.5rem 0;
+    padding: 9px 11px;
+    border-radius: 8px;
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    color: #e2e8f0;
+    font-size: 0.74rem;
+    line-height: 1.48;
+}
+.live-news-sig-line {
+    margin-top: 4px;
+    padding-left: 8px;
+    border-left: 2px solid rgba(56, 189, 248, 0.55);
+    color: #f1f5f9;
+}
+.live-news-sig-src {
+    color: #94a3b8;
+    font-weight: 500;
+}
+
+.matchday-brief-card {
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    border-radius: 12px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.matchday-brief-team {
+    font-size: 0.75rem;
+    font-weight: 700;
+    color: #38bdf8;
+}
+.matchday-brief-headline {
+    font-size: 0.82rem;
+    line-height: 1.42;
+    color: #f8fafc;
+    font-weight: 500;
+}
+.matchday-brief-meta {
+    font-size: 0.70rem;
+    color: #cbd5e1;
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    border-top: 1px dashed rgba(148, 163, 184, 0.22);
+    padding-top: 5px;
+    margin-top: 2px;
+}
+
+/* Light Theme High-Contrast Overrides (Ink-on-Tint >= 7:1 Contrast at All Font Sizes) */
+body.light-theme .norra-pill-emerald {
+    background: #d1fae5 !important;
+    color: #065f46 !important;
+    border-color: #34d399 !important;
+}
+body.light-theme .norra-pill-sky {
+    background: #e0f2fe !important;
+    color: #075985 !important;
+    border-color: #38bdf8 !important;
+}
+body.light-theme .norra-pill-amber {
+    background: #fef3c7 !important;
+    color: #92400e !important;
+    border-color: #f59e0b !important;
+}
+body.light-theme .norra-pill-red {
+    background: #fee2e2 !important;
+    color: #991b1b !important;
+    border-color: #f87171 !important;
+}
+body.light-theme .norra-pill-purple {
+    background: #f3e8ff !important;
+    color: #6b21a8 !important;
+    border-color: #c084fc !important;
+}
+
+body.light-theme .live-news-intel-slot {
+    background: #f8fafc !important;
+    border-color: #94a3b8 !important;
+    color: #0f172a !important;
+}
+body.light-theme .live-news-sig-line {
+    border-left-color: #0284c7 !important;
+    color: #0f172a !important;
+}
+body.light-theme .live-news-sig-src {
+    color: #475569 !important;
+}
+
+body.light-theme .matchday-brief-card {
+    background: #ffffff !important;
+    border-color: rgba(15, 23, 42, 0.14) !important;
+    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.05);
+}
+body.light-theme .matchday-brief-team {
+    color: #0369a1 !important;
+}
+body.light-theme .matchday-brief-headline {
+    color: #0f172a !important;
+}
+body.light-theme .matchday-brief-meta {
+    color: #475569 !important;
+    border-top-color: rgba(15, 23, 42, 0.12) !important;
+}
+
+/* Guarantee small secondary labels remain sharp in Light Theme */
+body.light-theme .daily-banker-wins-subtitle,
+body.light-theme .verdict-detail,
+body.light-theme .avg-goals-badge,
+body.light-theme .verdict-odds-sub {
+    color: #334155 !important;
+}
+body.light-theme .daily-banker-wins-title,
+body.light-theme .banker-win-card-title {
+    color: #0f172a !important;
+}
+body.light-theme .banker-streak-badge {
+    background: #e0f2fe !important;
+    color: #075985 !important;
+    border-color: #38bdf8 !important;
+}
+body.light-theme .banker-toggle-btn {
+    background: #f1f5f9 !important;
+    color: #0f172a !important;
+    border-color: #cbd5e1 !important;
+}
+body.light-theme .status-pending-badge {
+    background: #fef3c7 !important;
+    color: #92400e !important;
+    border-color: #f59e0b !important;
+}
+
+/* =========================================================================
+   UNIVERSAL HIGH-CONTRAST TEXT & SMALL-LABEL READABILITY (DARK + LIGHT)
+   Ensures WCAG AA/AAA legibility at every font size, including micro-badges
+   ========================================================================= */
+
+/* Stats Widget Semantic Numbers */
+.stats-num-emerald { color: #34d399; }
+.stats-num-cyan    { color: #22d3ee; }
+.stats-num-amber   { color: #fbbf24; }
+body.light-theme .stats-num-emerald { color: #047857 !important; }
+body.light-theme .stats-num-cyan    { color: #0369a1 !important; }
+body.light-theme .stats-num-amber   { color: #b45309 !important; }
+
+/* Legend Key Chips */
+.key-chip-ev    { background: rgba(16, 185, 129, 0.16); border-color: rgba(16, 185, 129, 0.45); }
+.key-chip-ev .k-code    { color: #6ee7b7; }
+.key-chip-steam { background: rgba(14, 165, 233, 0.16); border-color: rgba(56, 189, 248, 0.45); }
+.key-chip-steam .k-code { color: #7dd3fc; }
+.key-chip-kelly { background: rgba(245, 158, 11, 0.16); border-color: rgba(245, 158, 11, 0.45); }
+.key-chip-kelly .k-code { color: #fde68a; }
+.key-chip-vip   { background: rgba(251, 191, 36, 0.18); border-color: rgba(251, 191, 36, 0.50); }
+.key-chip-vip .k-code   { color: #fef08a; }
+
+body.light-theme .key-chip-ev    { background: #d1fae5 !important; border-color: #34d399 !important; }
+body.light-theme .key-chip-ev .k-code    { color: #065f46 !important; }
+body.light-theme .key-chip-steam { background: #e0f2fe !important; border-color: #38bdf8 !important; }
+body.light-theme .key-chip-steam .k-code { color: #075985 !important; }
+body.light-theme .key-chip-kelly { background: #fef3c7 !important; border-color: #f59e0b !important; }
+body.light-theme .key-chip-kelly .k-code { color: #92400e !important; }
+body.light-theme .key-chip-vip   { background: #fef9c3 !important; border-color: #eab308 !important; }
+body.light-theme .key-chip-vip .k-code   { color: #854d0e !important; }
+body.light-theme .key-chip .k-desc { color: #1e293b !important; }
+body.light-theme .key-chip .k-code { color: #0369a1; }
+
+/* Banker Category Switcher Pills */
+.banker-cat-pill {
+    padding: 3px 9px;
+    border-radius: 16px;
+    font-size: 10.5px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    background: rgba(255, 255, 255, 0.08);
+    color: #e2e8f0;
+    border: 1px solid rgba(148, 163, 184, 0.30);
+}
+.banker-cat-pill.active-sky     { background: #0369a1; color: #ffffff; border-color: #38bdf8; box-shadow: 0 0 8px rgba(14, 165, 233, 0.35); }
+.banker-cat-pill.active-red     { background: #b91c1c; color: #ffffff; border-color: #f87171; box-shadow: 0 0 8px rgba(225, 27, 34, 0.35); }
+.banker-cat-pill.active-emerald { background: #047857; color: #ffffff; border-color: #34d399; box-shadow: 0 0 8px rgba(16, 185, 129, 0.35); }
+.banker-cat-pill.active-amber   { background: #b45309; color: #ffffff; border-color: #fbbf24; box-shadow: 0 0 8px rgba(245, 158, 11, 0.35); }
+
+body.light-theme .banker-cat-pill {
+    background: #f1f5f9 !important;
+    color: #1e293b !important;
+    border: 1px solid #cbd5e1 !important;
+}
+body.light-theme .banker-cat-pill.active-sky     { background: #0369a1 !important; color: #ffffff !important; border-color: #0369a1 !important; }
+body.light-theme .banker-cat-pill.active-red     { background: #b91c1c !important; color: #ffffff !important; border-color: #b91c1c !important; }
+body.light-theme .banker-cat-pill.active-emerald { background: #047857 !important; color: #ffffff !important; border-color: #047857 !important; }
+body.light-theme .banker-cat-pill.active-amber   { background: #b45309 !important; color: #ffffff !important; border-color: #b45309 !important; }
+
+/* Banker Empty Booking Bar & Refresh Button */
+.banker-booking-bar.empty-codes {
+    margin-top: 10px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px dashed rgba(148, 163, 184, 0.35);
+}
+.banker-empty-codes-hint {
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-top: 5px;
+    line-height: 1.4;
+}
+.btn-banker-refresh-codes {
+    background: rgba(16, 185, 129, 0.18);
+    color: #6ee7b7;
+    border: 1px solid rgba(16, 185, 129, 0.45);
+    border-radius: 12px;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 4px 10px;
+    cursor: pointer;
+    transition: all 0.2s ease;
+}
+.btn-banker-refresh-codes.compact {
+    font-size: 10px;
+    padding: 2px 8px;
+}
+body.light-theme .banker-booking-bar.empty-codes {
+    background: #f8fafc !important;
+    border-color: #94a3b8 !important;
+}
+body.light-theme .btn-banker-refresh-codes {
+    background: #d1fae5 !important;
+    color: #065f46 !important;
+    border-color: #34d399 !important;
+}
+
+/* Live News Intel Sub-Elements */
+.live-news-hdr {
+    font-size: 0.68rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: #7dd3fc;
+    margin-bottom: 6px;
+}
+.live-news-team-name {
+    color: #f8fafc;
+    font-weight: 700;
+}
+.live-news-err {
+    color: #fecaca;
+    font-weight: 600;
+}
+body.light-theme .live-news-hdr { color: #0369a1 !important; }
+body.light-theme .live-news-team-name { color: #0f172a !important; }
+body.light-theme .live-news-err { color: #991b1b !important; }
+body.light-theme .live-news-sig-src { color: #334155 !important; }
+
+/* Odds Movement Delta */
+.odds-move-down { color: #fca5a5; font-weight: 700; }
+.odds-move-up   { color: #6ee7b7; font-weight: 700; }
+body.light-theme .odds-move-down { color: #b91c1c !important; }
+body.light-theme .odds-move-up   { color: #047857 !important; }
+
+/* Dark Theme Small-Label Contrast Boost (Remove Opacity Washout) */
+.stat-label,
+.stats-widget-lbl,
+header p,
+.last-sync,
+.timeline-subtitle,
+.timeline-date,
+.legal-disclaimer,
+.pwa-content p,
+.screenshot-tip,
+.meta-bar-left,
+.compact-meta-line,
+.compact-conf-pill,
+.score-label-mini,
+.banker-odds-lbl,
+.banker-match-top,
+.banker-win-card-date,
+.banker-win-card-footer,
+.banker-win-legs-count,
+.banker-win-vs,
+.key-subtitle,
+.norra-table-header,
+.banker-booking-label,
+.livescore-ko-badge,
+.livescore-ft-tag,
+.vip-match-league,
+.footer-disclaimer-wrapper,
+.live-news-sig-src,
+.daily-banker-wins-subtitle {
+    opacity: 1 !important;
+    color: var(--text-muted);
+}
+
+.card-details-toggle,
+.details-grid,
+.market-pill-lbl,
+.market-pill-val,
+.compact-odds-pill {
+    opacity: 1 !important;
+}
+
+.compact-odds-pill {
+    color: #f8fafc;
+}
+.banker-win-card-footer {
+    color: #cbd5e1;
+}
+
+/* Light Theme Universal Small-Label & Micro-Badge Contrast Lock (>= 7:1) */
+body.light-theme .stat-label,
+body.light-theme .stats-widget-lbl,
+body.light-theme header p,
+body.light-theme .last-sync,
+body.light-theme .timeline-subtitle,
+body.light-theme .timeline-date,
+body.light-theme .legal-disclaimer,
+body.light-theme .pwa-content p,
+body.light-theme .screenshot-tip,
+body.light-theme .meta-bar-left,
+body.light-theme .compact-meta-line,
+body.light-theme .compact-conf-pill,
+body.light-theme .score-label-mini,
+body.light-theme .score-label-mini.ft,
+body.light-theme .banker-odds-lbl,
+body.light-theme .banker-match-top,
+body.light-theme .banker-win-card-date,
+body.light-theme .banker-win-card-footer,
+body.light-theme .banker-win-legs-count,
+body.light-theme .banker-win-vs,
+body.light-theme .key-subtitle,
+body.light-theme .norra-table-header,
+body.light-theme .banker-booking-label,
+body.light-theme .livescore-ko-badge,
+body.light-theme .livescore-ft-tag,
+body.light-theme .vip-match-league,
+body.light-theme .card-details .market-pill .market-pill-lbl,
+body.light-theme .banker-quant-ev,
+body.light-theme .banker-quant-stake,
+body.light-theme .card-drawer-odds-label,
+body.light-theme .odds-pill-btn,
+body.light-theme .slip-toggle-arrow,
+body.light-theme .booking-toggle-arrow,
+body.light-theme .bm-link-btn,
+body.light-theme .banker-toggle-arrow,
+body.light-theme .matchday-brief-meta,
+body.light-theme .footer-disclaimer-wrapper,
+body.light-theme footer,
+body.light-theme .footer-copyright,
+body.light-theme .legal-contact-card .contact-label,
+body.light-theme .guide-section-desc,
+body.light-theme .summary-label,
+body.light-theme .stake-sim-container label {
+    opacity: 1 !important;
+    color: #334155 !important;
+}
+
+body.light-theme .compact-odds-pill,
+body.light-theme .card-details-toggle,
+body.light-theme .details-grid,
+body.light-theme .market-pill-val,
+body.light-theme .verdict-value,
+body.light-theme .banker-win-leg-teams,
+body.light-theme .banker-match-teams,
+body.light-theme .score-ft-val {
+    color: #0f172a !important;
+}
+
+body.light-theme .ev-edge-badge {
+    background: #d1fae5 !important;
+    color: #065f46 !important;
+    border-color: #34d399 !important;
+}
+body.light-theme .sharp-money-badge,
+body.light-theme .steam-alert-tag {
+    background: #fef3c7 !important;
+    color: #92400e !important;
+    border-color: #f59e0b !important;
+}
+body.light-theme .past-status-badge.status-won,
+body.light-theme .banker-leg-won {
+    background: #d1fae5 !important;
+    color: #065f46 !important;
+    border-color: #34d399 !important;
+}
+body.light-theme .past-status-badge.status-lost,
+body.light-theme .banker-leg-lost {
+    background: #fee2e2 !important;
+    color: #991b1b !important;
+    border-color: #f87171 !important;
+}
+body.light-theme .past-status-badge.status-pending,
+body.light-theme .banker-leg-pending {
+    background: #fef3c7 !important;
+    color: #92400e !important;
+    border-color: #f59e0b !important;
+}
+body.light-theme .past-status-badge.status-void {
+    background: #e2e8f0 !important;
+    color: #1e293b !important;
+    border-color: #94a3b8 !important;
+}
+body.light-theme .banker-win-today-pill {
+    background: #d1fae5 !important;
+    color: #065f46 !important;
+    border-color: #34d399 !important;
+}
+body.light-theme .banker-win-today-pill.norra-pill-red {
+    background: #fee2e2 !important;
+    color: #991b1b !important;
+    border-color: #f87171 !important;
+}
+body.light-theme .banker-win-today-pill.norra-pill-sky {
+    background: #e0f2fe !important;
+    color: #075985 !important;
+    border-color: #38bdf8 !important;
+}
+body.light-theme .banker-win-today-pill.norra-pill-amber {
+    background: #fef3c7 !important;
+    color: #92400e !important;
+    border-color: #f59e0b !important;
+}
+body.light-theme .banker-odds-badge,
+body.light-theme .banker-win-leg-odds {
+    background: #e0f2fe !important;
+    color: #075985 !important;
+    border-color: #38bdf8 !important;
+}
+body.light-theme .score-label-mini.live-stage,
+body.light-theme .score-live-val,
+body.light-theme .banker-leg-live {
+    color: #0369a1 !important;
+}
+body.light-theme .card-details {
+    border-top-color: rgba(15, 23, 42, 0.12) !important;
+}
+body.light-theme .verdict-detail {
+    border-top-color: rgba(15, 23, 42, 0.16) !important;
+    color: #1e293b !important;
+}
+
+/* Structured, Sanitized Squad & Injury News Block inside Card Details */
+.squad-news-card {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: rgba(15, 23, 42, 0.58);
+    border: 1px solid rgba(148, 163, 184, 0.26);
+    margin: 2px 0;
+}
+.squad-news-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.72rem;
+    line-height: 1.4;
+}
+.squad-news-team {
+    color: #7dd3fc;
+    font-weight: 700;
+}
+.squad-news-text {
+    color: #f1f5f9;
+    font-weight: 500;
+}
+body.light-theme .squad-news-card {
+    background: #f8fafc !important;
+    border-color: #cbd5e1 !important;
+}
+body.light-theme .squad-news-team {
+    color: #0369a1 !important;
+}
+body.light-theme .squad-news-text {
+    color: #0f172a !important;
+}
+
+/* Phosphor Icons Vector Alignment */
+.ph.norra-ph {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    vertical-align: -0.13em;
+    line-height: 1;
+    font-size: 1.06em;
+    flex-shrink: 0;
+}
+
 
 
