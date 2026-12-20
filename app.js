@@ -25,7 +25,7 @@ window.toggleTheme = toggleTheme;
 // Self-healing App Version Cache Management
 (function checkAppVersion() {
     try {
-        const CURRENT_APP_VERSION = '3.5.7';
+        const CURRENT_APP_VERSION = '3.5.8';
         const lastVersion = localStorage.getItem('norra_app_version');
         if (lastVersion !== CURRENT_APP_VERSION) {
             // New version deployed: purge cached predictions so users instantly see fresh live data
@@ -139,32 +139,31 @@ window.triggerDOMRepaintFlip = function(targetTab) {
                 return;
             }
         }
-        // Double-rAF + forced layout: guarantees first paint on mobile WebView/Chrome
-        // without requiring a tab switch / visibilitychange.
-        const paint = () => {
-            try {
-                if (typeof renderGrid === 'function') renderGrid();
-            } catch (_) {}
+        // First-paint only: rebuild when empty; otherwise force layout without re-running cardEntrance
+        const paint = (forceRebuild) => {
             const grid = document.getElementById('prediction-grid');
-            if (grid) {
-                void grid.offsetHeight;
-                // Nudge compositor if cards were measured at 0 height under splash
-                if (!grid.querySelector('.prediction-card') && typeof getActiveViewFilteredPredictions === 'function') {
-                    try {
-                        if ((typeof todayPredictions !== 'undefined' && todayPredictions.length) ||
-                            (typeof allPredictions !== 'undefined' && allPredictions.length)) {
-                            renderGrid();
-                            void grid.offsetHeight;
-                        }
-                    } catch (_) {}
+            const hasCards = grid && grid.querySelector('.prediction-card');
+            const hasData = (typeof todayPredictions !== 'undefined' && todayPredictions.length > 0) ||
+                (typeof allPredictions !== 'undefined' && allPredictions.length > 0) ||
+                (typeof tomorrowPredictions !== 'undefined' && tomorrowPredictions.length > 0);
+            try {
+                if ((!hasCards && hasData) || forceRebuild) {
+                    if (typeof renderGrid === 'function') renderGrid();
                 }
-            }
+            } catch (_) {}
+            if (grid) void grid.offsetHeight;
         };
         window.requestAnimationFrame(() => {
-            window.requestAnimationFrame(paint);
+            window.requestAnimationFrame(() => paint(false));
         });
-        // Deferred safety pass (splash removal / late font layout)
-        setTimeout(paint, 320);
+        // One deferred empty-grid safety pass (no repeat rebuild if cards already painted)
+        if (!window._deferredEmptyPaintScheduled) {
+            window._deferredEmptyPaintScheduled = true;
+            setTimeout(() => {
+                window._deferredEmptyPaintScheduled = false;
+                paint(false);
+            }, 350);
+        }
     } catch (e) {
         console.warn('Repaint sync note:', e);
     }
@@ -1102,20 +1101,21 @@ function processPredictionsData(data) {
         renderGrid();
     }
     
-    // Guarantee cards paint on first load (mobile often skips first composite until tab switch)
+    // First-load paint: one grid build, then a light flip only if still empty (no multi-second rebuild loop)
     if (todayPredictions.length > 0 || allPredictions.length > 0 || tomorrowPredictions.length > 0) {
-        try {
-            if (typeof renderGrid === 'function') renderGrid();
-        } catch (_) {}
+        if (!inPlaceUpdated) {
+            try {
+                if (typeof renderGrid === 'function') renderGrid();
+            } catch (_) {}
+        }
         if (!window._initialRepaintDone) {
             window._initialRepaintDone = true;
-            if (typeof window.triggerDOMRepaintFlip === 'function') {
-                window.triggerDOMRepaintFlip();
-            }
             setTimeout(() => {
                 try {
-                    if (typeof renderGrid === 'function') renderGrid();
-                    if (typeof window.triggerDOMRepaintFlip === 'function') window.triggerDOMRepaintFlip();
+                    const grid = document.getElementById('prediction-grid');
+                    if (grid && !grid.querySelector('.prediction-card') && typeof window.triggerDOMRepaintFlip === 'function') {
+                        window.triggerDOMRepaintFlip();
+                    }
                 } catch (_) {}
             }, 400);
         }
@@ -1931,6 +1931,19 @@ function renderGrid() {
             }
         });
     }
+
+    // One-shot entrance animation (removed after play so rebuilds/live updates don't re-pulse)
+    try {
+        grid.querySelectorAll('.prediction-card:not(.card-enter-done)').forEach((card, i) => {
+            card.classList.add('card-enter');
+            const done = () => {
+                card.classList.remove('card-enter');
+                card.classList.add('card-enter-done');
+            };
+            card.addEventListener('animationend', done, { once: true });
+            setTimeout(done, 600);
+        });
+    } catch (_) {}
 
     // Render Automated Daily AI Banker Ticket
     try {
