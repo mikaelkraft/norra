@@ -3932,19 +3932,20 @@ body.light-theme .player-chip {
     display: flex;
     flex-direction: row !important;
     justify-content: center !important;
-    align-items: center !important;
-    gap: 4px !important;
-    margin: -0.4rem auto 0.8rem !important;
-    padding: 0 4px !important;
+    align-items: stretch !important;
+    gap: 8px !important;
+    margin: 0.35rem auto 1rem !important;
+    padding: 6px 8px !important;
     width: 100% !important;
-    max-width: 440px !important;
+    max-width: 520px !important;
+    min-height: 48px !important;
     flex-wrap: nowrap !important;
     overflow-x: auto !important;
     -ms-overflow-style: none;
     box-sizing: border-box !important;
 }
 #today-sub-toggle {
-    margin: 0.8rem auto 1.2rem !important;
+    margin: 0.9rem auto 1.15rem !important;
 }
 .sub-toggle-container::-webkit-scrollbar {
     display: none;
@@ -3952,21 +3953,27 @@ body.light-theme .player-chip {
     height: 0;
 }
 .sub-toggle-btn {
-    background: rgba(255, 255, 255, 0.03);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.12);
     color: var(--text-dim);
-    padding: 4px 6px !important;
-    border-radius: 14px !important;
-    font-size: 0.64rem !important;
-    font-weight: 600;
+    padding: 12px 14px !important;
+    min-height: 44px !important;
+    border-radius: 16px !important;
+    font-size: 0.82rem !important;
+    font-weight: 700;
+    line-height: 1.25 !important;
     cursor: pointer;
     transition: all 0.2s ease;
     font-family: 'Orbitron', sans-serif;
     white-space: nowrap !important;
     flex: 1 1 0% !important;
     text-align: center;
-    letter-spacing: 0px;
+    letter-spacing: 0.2px;
     min-width: 0 !important;
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    gap: 4px;
     overflow: hidden;
     text-overflow: ellipsis;
 }
