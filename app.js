@@ -25,7 +25,7 @@ window.toggleTheme = toggleTheme;
 // Self-healing App Version Cache Management
 (function checkAppVersion() {
     try {
-        const CURRENT_APP_VERSION = '3.6.0';
+        const CURRENT_APP_VERSION = '3.6.1';
         const lastVersion = localStorage.getItem('norra_app_version');
         if (lastVersion !== CURRENT_APP_VERSION) {
             // New version deployed: purge cached predictions so users instantly see fresh live data
@@ -144,11 +144,30 @@ window.forceShowPredictionGrid = function() {
             grid.style.opacity = '1';
             grid.style.minHeight = '120px';
         }
-        // Ensure we are on a predictions tab if we have data
-        if (typeof currentView !== 'undefined' && currentView === 'live') {
-            // leave live alone
-        } else if (typeof currentView !== 'undefined' && currentView !== 'active' && currentView !== 'tomorrow' && currentView !== 'yesterday' && currentView !== 'past') {
-            if (typeof switchView === 'function') switchView('active');
+        // Prefer Today + All so cards are never stuck behind empty Upcoming/Finished
+        if (typeof currentView !== 'undefined' && currentView !== 'live') {
+            if (currentView !== 'active' && currentView !== 'tomorrow' && currentView !== 'yesterday' && currentView !== 'past') {
+                if (typeof switchView === 'function') switchView('active');
+            }
+            if (typeof currentView !== 'undefined' && currentView === 'active') {
+                const hasToday = (typeof todayPredictions !== 'undefined' && todayPredictions.length > 0);
+                let filteredLen = 0;
+                try {
+                    if (typeof getActiveViewFilteredPredictions === 'function') {
+                        filteredLen = getActiveViewFilteredPredictions().length;
+                    }
+                } catch (_) {}
+                if (hasToday && filteredLen === 0) {
+                    todaySubView = 'all';
+                    try { sessionStorage.setItem('norra_today_subview', 'all'); } catch(_) {}
+                    const btnUpcoming = document.getElementById('btn-sub-today-upcoming');
+                    const btnFinished = document.getElementById('btn-sub-today-finished');
+                    const btnAll = document.getElementById('btn-sub-today-all');
+                    if (btnAll) btnAll.classList.add('active');
+                    if (btnUpcoming) btnUpcoming.classList.remove('active');
+                    if (btnFinished) btnFinished.classList.remove('active');
+                }
+            }
         }
         if (typeof renderGrid === 'function') {
             renderGrid();
@@ -1064,6 +1083,15 @@ function processPredictionsData(data) {
         } else {
             todaySubView = 'all';
         }
+    }
+    // Never leave the board empty when today has picks but Upcoming/Finished filters hide them
+    if (todayPredictions.length > 0) {
+        const upcomingN = todayPredictions.filter(p => !isMatchFinished(p)).length;
+        const finishedN = todayPredictions.filter(p => isMatchFinished(p)).length;
+        if (todaySubView === 'upcoming' && upcomingN === 0) todaySubView = 'all';
+        if (todaySubView === 'finished' && finishedN === 0) todaySubView = 'all';
+    } else {
+        todaySubView = 'all';
     }
 
     if (todaySubView === 'all') {
