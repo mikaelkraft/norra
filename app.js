@@ -25,7 +25,7 @@ window.toggleTheme = toggleTheme;
 // Self-healing App Version Cache Management
 (function checkAppVersion() {
     try {
-        const CURRENT_APP_VERSION = '3.5.9';
+        const CURRENT_APP_VERSION = '3.6.0';
         const lastVersion = localStorage.getItem('norra_app_version');
         if (lastVersion !== CURRENT_APP_VERSION) {
             // New version deployed: purge cached predictions so users instantly see fresh live data
@@ -128,6 +128,37 @@ const archiveItemsPerPage = 30;
 // Hardware-Accelerated Layout & Compositor Sync:
 // Guarantees Chromium/Blink (Chrome/Edge/Brave) and WebKit browsers paint prediction cards immediately
 // without layout thrashing, DOM flickering, or dropping compositor frames.
+
+// Force prediction grid visible + painted (fixes blank until tab switch on mobile/PWA)
+window.forceShowPredictionGrid = function() {
+    try {
+        const grid = document.getElementById('prediction-grid');
+        const liveContainer = document.getElementById('live-scores-container');
+        if (liveContainer && (typeof currentView === 'undefined' || currentView !== 'live')) {
+            liveContainer.classList.add('hidden');
+        }
+        if (grid) {
+            grid.classList.remove('hidden');
+            grid.style.display = 'flex';
+            grid.style.visibility = 'visible';
+            grid.style.opacity = '1';
+            grid.style.minHeight = '120px';
+        }
+        // Ensure we are on a predictions tab if we have data
+        if (typeof currentView !== 'undefined' && currentView === 'live') {
+            // leave live alone
+        } else if (typeof currentView !== 'undefined' && currentView !== 'active' && currentView !== 'tomorrow' && currentView !== 'yesterday' && currentView !== 'past') {
+            if (typeof switchView === 'function') switchView('active');
+        }
+        if (typeof renderGrid === 'function') {
+            renderGrid();
+        }
+        if (grid) void grid.offsetHeight;
+    } catch (e) {
+        console.warn('forceShowPredictionGrid note:', e);
+    }
+};
+
 window.triggerDOMRepaintFlip = function(targetTab) {
     try {
         if (targetTab) {
@@ -788,7 +819,18 @@ function processPredictionsData(data) {
         }
     }
     
-    allPredictions = (data.active_predictions || data.predictions || []).map(normalizePredictionOdds);
+    allPredictions = (data.active_predictions || data.predictions || []).map(normalizePredictionOdds).map(function(p) {
+        // Derive VIP board flags if backend has not redeployed board_tier yet
+        const g = String(p.sniper_grade || (p.sniper_audit && p.sniper_audit.grade) || '').toUpperCase();
+        if (!p.board_tier) {
+            if (g === 'S' || g === 'S+') p.board_tier = 'vip';
+            else if (String(p.main || '').toLowerCase().indexOf('procedurally') >= 0) p.board_tier = 'dropped';
+            else p.board_tier = 'volume';
+        }
+        if (p.vip_eligible == null) p.vip_eligible = (g === 'S' || g === 'S+' || p.board_tier === 'vip');
+        if (!p.sniper_grade && g) p.sniper_grade = g;
+        return p;
+    });
     pastPredictions = (data.past_predictions || []).map(normalizePredictionOdds);
     
     function normalizePredictionOdds(p) {
@@ -1110,23 +1152,24 @@ function processPredictionsData(data) {
         renderGrid();
     }
     
-    // First-load paint: one grid build, then a light flip only if still empty (no multi-second rebuild loop)
-    if (todayPredictions.length > 0 || allPredictions.length > 0 || tomorrowPredictions.length > 0) {
-        if (!inPlaceUpdated) {
-            try {
-                if (typeof renderGrid === 'function') renderGrid();
-            } catch (_) {}
-        }
+    // Always force grid paint after data hydrate (tab-switch should never be required)
+    if (todayPredictions.length > 0 || allPredictions.length > 0 || tomorrowPredictions.length > 0 || yesterdayPredictions.length > 0) {
+        try {
+            if (typeof window.forceShowPredictionGrid === 'function') {
+                window.forceShowPredictionGrid();
+            } else if (!inPlaceUpdated && typeof renderGrid === 'function') {
+                renderGrid();
+            }
+        } catch (_) {}
         if (!window._initialRepaintDone) {
             window._initialRepaintDone = true;
+            // Immediate + short deferred paints cover splash removal & late layout
+            requestAnimationFrame(() => {
+                try { if (typeof window.forceShowPredictionGrid === 'function') window.forceShowPredictionGrid(); } catch (_) {}
+            });
             setTimeout(() => {
-                try {
-                    const grid = document.getElementById('prediction-grid');
-                    if (grid && !grid.querySelector('.prediction-card') && typeof window.triggerDOMRepaintFlip === 'function') {
-                        window.triggerDOMRepaintFlip();
-                    }
-                } catch (_) {}
-            }, 400);
+                try { if (typeof window.forceShowPredictionGrid === 'function') window.forceShowPredictionGrid(); } catch (_) {}
+            }, 450);
         }
     }
     
@@ -1201,13 +1244,17 @@ async function fetchPredictions(retryCount = 0) {
         localStorage.setItem('cached_predictions', JSON.stringify(data));
         localStorage.setItem('cached_predictions_ts', Date.now().toString());
         processPredictionsData(data);
+        try {
+            if (typeof window.forceShowPredictionGrid === 'function') window.forceShowPredictionGrid();
+        } catch (_) {}
         if (!window._networkRepaintDone && (todayPredictions.length > 0 || allPredictions.length > 0)) {
             window._networkRepaintDone = true;
             setTimeout(() => {
-                if (typeof window.triggerDOMRepaintFlip === 'function') {
-                    window.triggerDOMRepaintFlip();
-                }
-            }, 100);
+                try {
+                    if (typeof window.forceShowPredictionGrid === 'function') window.forceShowPredictionGrid();
+                    else if (typeof window.triggerDOMRepaintFlip === 'function') window.triggerDOMRepaintFlip();
+                } catch (_) {}
+            }, 120);
         }
         
     } catch (err) {
